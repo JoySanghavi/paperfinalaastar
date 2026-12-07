@@ -9,11 +9,16 @@ so nothing in the project is overwritten.
   TestMockData      scripts/gen_mock_data.py reproduces data/ exactly (on the device data/ was made on)
   TestPlotScripts   scripts/plot_pipeline.py: every value check passes;
                     scripts/plot_reference.py: the calibrator is seen on every observed baseline
-  TestRun04         output/run_04 is a run of the current config.yml, with complete posterior samples
+  TestRun           a falcon run has its complete posterior samples, inside the priors of the run's
+                    OWN config.yml (so any run works, whatever its priors or antenna layout). The run
+                    is RUN_NAME below (a folder under output/ or a path); None = the latest run, i.e.
+                    the folder under output/ whose config.yml was written most recently. The run
+                    used is printed as "TestRun: using ...".
 """
 
 import contextlib
 import io
+import os
 import runpy
 import sys
 import tempfile
@@ -33,7 +38,23 @@ import model                        # noqa: E402
 import settings                     # noqa: E402
 
 DATA = settings.DATA_DIR
-RUN = ROOT / "output" / "run_04"
+
+# Training run checked by TestRun: a folder name under output/ (e.g. "my_run") or a path.
+# None = the latest run: the folder under output/ whose config.yml (written by falcon at launch)
+# is the newest.
+RUN_NAME = None
+
+
+def _select_run(run_name):
+    """Run folder for run_name (name under output/ or a path); None → the latest run; None if there is none."""
+    if run_name is not None:
+        path = Path(run_name)
+        return path if path.is_dir() else ROOT / "output" / run_name
+    configs = sorted((ROOT / "output").glob("*/config.yml"), key=lambda p: p.stat().st_mtime)
+    return configs[-1].parent if configs else None
+
+
+RUN = _select_run(RUN_NAME)
 
 
 @contextlib.contextmanager
@@ -101,43 +122,48 @@ class TestPlotScripts(unittest.TestCase):
     def test_plot_reference_summary(self):
         import plot_reference
         s = plot_reference.summarize(plot_reference.reference_view())
-        counts = model.sky_matrix.counts.cpu().numpy()
-        first_row = model.sky_matrix.i_idx.cpu().numpy() == 0
-        self.assertEqual(s["observed baselines"], int((counts > 0).sum()))
+        obs = model.sky_matrix.observed_matrix().cpu().numpy()       # on-on baselines only
+        self.assertEqual(s["observed baselines"], int(np.triu(obs).sum()))
         usable = [v for k, v in s.items() if k.startswith("usable baselines")][0]
         self.assertEqual(usable, s["observed baselines"])            # a 0.3 px calibrator: flat |FFT|
-        usable_row = [v for k, v in s.items() if k.startswith("usable first-row")][0]
-        self.assertEqual(usable_row, int((counts[first_row] > 0).sum()))
+        usable_row = [v for k, v in s.items() if k.startswith("usable reference-row")][0]
+        self.assertEqual(usable_row, int(obs[settings.REF_ANT].sum()))
         self.assertAlmostEqual(s["sky peak"], settings.CALIBRATOR_FLUX, places=5)
 
 
-@unittest.skipUnless(RUN.exists(), "output/run_04 not present")
-class TestRun04(unittest.TestCase):
+@unittest.skipUnless(RUN is not None and (RUN / "config.yml").exists(),
+                     f"no run to check (RUN_NAME = {RUN_NAME!r}, resolved to {RUN})")
+class TestRun(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        print(f"\nTestRun: using {RUN}", file=sys.stderr)
+        cls.cfg = yaml.safe_load((RUN / "config.yml").read_text())        # the run's own config
         cls.files = sorted((RUN / "samples" / "posterior").glob("*.npz"))
 
-    def test_run_used_current_config(self):
-        run_cfg = yaml.safe_load((RUN / "config.yml").read_text())
-        cur_cfg = yaml.safe_load(settings.CONFIG_PATH.read_text())
-        for key in ("graph", "buffer", "sample"):
-            with self.subTest(section=key):
-                self.assertEqual(run_cfg[key], cur_cfg[key], f"output/run_04 '{key}' differs from config.yml")
+    def _priors(self, node):
+        lo, hi = np.array([p[1:] for p in self.cfg["graph"][node]["simulator"]["priors"]], dtype=float).T
+        return lo, hi
+
+    def _require_samples(self):
+        if not self.files:
+            self.fail(f"{RUN.name} has no posterior samples in samples/posterior/ — training not finished?")
 
     def test_posterior_samples_complete(self):
-        n = yaml.safe_load(settings.CONFIG_PATH.read_text())["sample"]["posterior"]["n"]
-        self.assertEqual(len(self.files), n)
+        self._require_samples()
+        n = self.cfg["sample"]["posterior"]["n"]
+        self.assertEqual(len(self.files), n, f"{RUN.name}: {len(self.files)} posterior samples, its config asks for {n}")
         with np.load(self.files[0]) as d:
-            self.assertEqual(d["pw"].shape, (len(settings.PW_NAMES),))
-            self.assertEqual(d["z"].shape, (2 * model.N_UNKNOWN,))
+            for node in ("pw", "z"):
+                with self.subTest(node=node):
+                    self.assertEqual(d[node].shape, (len(self._priors(node)[0]),))
 
     def test_posterior_samples_inside_priors(self):
-        graph = yaml.safe_load(settings.CONFIG_PATH.read_text())["graph"]
+        self._require_samples()
         for node in ("pw", "z"):
-            lo, hi = np.array([p[1:] for p in graph[node]["simulator"]["priors"]], dtype=float).T
+            lo, hi = self._priors(node)
             s = np.stack([np.load(f)[node] for f in self.files])
             with self.subTest(node=node):
-                self.assertTrue(np.all((s >= lo) & (s <= hi)))
+                self.assertTrue(np.all((s >= lo) & (s <= hi)), f"{RUN.name}: {node} samples outside its priors")
 
 
 if __name__ == "__main__":

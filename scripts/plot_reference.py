@@ -35,7 +35,6 @@ import settings
 device = "cuda" if torch.cuda.is_available() else "cpu"
 SIGMA_REF = settings.CALIBRATOR_SIGMA   # calibrator width of the pipeline [px]
 PREFACTOR = settings.CALIBRATOR_FLUX    # calibrator peak of the pipeline [mK]
-KNOWNANT  = settings.KNOWN_ANT          # known (unit-gain) antennas
 DYN_RANGE = 1e-8       # log colour scales span [max * DYN_RANGE, max]
 
 
@@ -51,18 +50,18 @@ def instrument():
     nant   = func.nant_from_padded(padded)
     config = func.SimulationConfig(nant=nant, padded=padded, device=device,
                                    subsetindex=func.split_indices(padded.shape[0], settings.N_SUBSETS))
-    # Same true gains as scripts/gen_mock_data.py; the last KNOWNANT antennas have unit gain
-    true_z = settings.true_z(nant - 1 - KNOWNANT)
+    # Same true gains as scripts/gen_mock_data.py (antenna layout from settings.py)
+    true_z = settings.true_z(len(settings.UNCAL_ANT))
     i, j = torch.triu_indices(nant, nant, offset=1)
     dense = func.SkyMatrixGenerator(padded, config.shape, nant)
     return dict(
         config=config, nant=nant, i=i.numpy(), j=j.numpy(),
-        observed=_np(dense.counts > 0),                # (n_baselines,) observed, DC excluded as in the pipeline
+        observed=_np(dense.counts > 0),                # (n_baselines,) observed between on antennas, DC excluded
         UV_gen=func.UVMapGenerator(config),
         unit_uv=func.UnitUVMapGenerator(config)(),          # (1, 2, N, N)
         dense=dense,
-        true_gains=func.theta_to_gains(true_z, KNOWNANT).to(device),
-        unit_gains=func.theta_to_gains(torch.zeros(1, 2 * (nant - 1), device=device)),
+        true_gains=func.theta_to_gains(true_z).to(device),
+        unit_gains=func.unit_gains(device),
     )
 
 
@@ -104,16 +103,17 @@ def reference_view(sigma=SIGMA_REF, prefactor=PREFACTOR, center=None):
 def summarize(view, rel_threshold=1e-3):
     """Key numbers: how much of the calibrator the instrument actually sees."""
     ins = instrument()
-    i, j, obs = ins["i"], ins["j"], ins["observed"]
+    i, j, obs = ins["i"], ins["j"], ins["observed"]        # obs: baselines between antennas that are on
     s = np.abs(view["S_ref"][i, j])
     usable = s > rel_threshold * s.max() if s.max() > 0 else np.zeros_like(obs)
+    ref_row = np.isin(i, settings.REF_ANT) | np.isin(j, settings.REF_ANT)   # baselines (r, j)
     P = np.abs(view["uvimage"]) ** 2
     P[0, 0] = 0.0                                                      # DC is never sampled
     out = {
         "sigma (px)":                          view["sigma"],
         "observed baselines":                  int(obs.sum()),
         f"usable baselines (|S|>{rel_threshold:g} max)": int((usable & obs).sum()),
-        f"usable first-row entries (of {ins['nant'] - 1})": int(usable[i == 0].sum()),
+        f"usable reference-row entries (of {int(ref_row.sum())})": int((usable & ref_row).sum()),
         "non-DC sky power on sampled cells":   float(P[view["coverage"] > 0].sum() / max(P.sum(), 1e-300)),
         "sky peak":                            float(view["image"].max()),
         "dirty peak (unit gains)":             float(view["dirty_unit"].max()),

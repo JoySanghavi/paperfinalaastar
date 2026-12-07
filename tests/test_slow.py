@@ -8,7 +8,8 @@ touched) and the Fisher forecast writes to a temporary file.
 
   TestNotebooks      every notebook runs top to bottom without an error (plot_posteriors: its set-up
                      cells, including the truth check — the full notebook rewrites the PDFs / GIFs of
-                     output/run_04)
+                     its run). plot_posteriors and fisher_analysis use the run set by RUN_NAME in
+                     their first code cell.
   TestFisherForecast fisher/fisher_forecast.py runs and agrees with fisher/fisher_results.npz to
                      Monte-Carlo precision (the stored bundle may come from the other device)
 """

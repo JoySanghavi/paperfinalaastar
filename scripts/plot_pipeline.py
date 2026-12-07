@@ -5,7 +5,7 @@ src/settings.py and the node classes of src/model.py (so the plots test the real
   01_science_sky.png   δ, Tb (true sky), |uvimage|, measured vs analytic P(k)
   02_uv_and_gains.png  UV coverage per subset, true gains, gain-weighted UV maps
   03_observed_sky.png  true sky (no DC) vs dirty images (unit / true gains), PSF, pk_obs
-  04_reference.png     calibrator, S_ref, V_ref = G S_ref G†, first-row checks
+  04_reference.png     calibrator, S_ref, V_ref = G S_ref G†, reference-row checks
 
 Conventions: images have the phase (beam) centre at pixel (N//2, N//2); UV arrays are in
 FFT order (DC at [0, 0]) and are fftshift-ed ONLY for display, so the plotted UV axes are
@@ -36,11 +36,10 @@ OUT.mkdir(parents=True, exist_ok=True)
 dev = model.device
 N, L = model.config.shape, model.config.BoxSize
 dx = L / N
-knownant = model.KNOWN_ANT
 nant = model.NANT
 
 # True parameters — identical to scripts/gen_mock_data.py
-true_z = settings.true_z(model.N_UNKNOWN).numpy()
+true_z = settings.true_z(model.N_UNCAL).numpy()
 true_pw = np.array([settings.TRUE_PW], dtype=np.float32)
 FIELD_SEED = settings.TRUE_FIELD_SEED
 
@@ -121,7 +120,7 @@ obsx = model.DirtyImageFromUV().simulate_batch(1, x)                   # (1, 2, 
 pk_obs = model.PkFromDirtyImage().simulate_batch(1, obsx)              # (1, 2, n_bins)
 
 # Same chain with unit gains = perfectly calibrated instrument
-unit_gains = np_(func.theta_to_gains(torch.zeros(1, 2 * (nant - 1 - knownant)), knownant))
+unit_gains = np_(func.unit_gains())
 st_u = model.UVTracksFromGains().simulate_batch(1, unit_gains)
 x_u = model.NormalisedUV().simulate_batch(1, model.TrackedUVFromSky().simulate_batch(1, uvimage, st_u))
 obsx_u = model.DirtyImageFromUV().simulate_batch(1, x_u)
@@ -199,8 +198,10 @@ for s in range(2):
     show_uv(fig, ax[0, s], c, f"2{'ab'[s]}  UV coverage, subset {s}  ({sampled[s].mean():.1%} of px)",
             "30 s integrations per px", norm=LogNorm(1, np.nanmax(unit_cnt)))
 idx = np.arange(nant)
-groups = [(idx == 0, "reference g₀ = 1", INK), ((idx >= 1) & (idx < nant - knownant), "unknown (from z)", BLUE),
-          (idx >= nant - knownant, f"known g = 1 ({knownant})", ORANGE)]
+groups = [(np.isin(idx, settings.REF_ANT), "reference g = 1", INK),
+          (np.isin(idx, settings.UNCAL_ANT), "uncalibrated (from z)", BLUE),
+          (np.isin(idx, settings.KNOWN_ANT), f"known g = 1 ({len(settings.KNOWN_ANT)})", ORANGE),
+          (np.isin(idx, settings.OFF_ANT), f"off g = 0 ({len(settings.OFF_ANT)})", INK2)]
 for msk, lab, col in groups:
     ax[0, 2].plot(idx[msk], np.abs(g[msk]), "o", ms=3, color=col, label=lab)
     ax[0, 3].plot(idx[msk], np.angle(g[msk]), "o", ms=3, color=col, label=lab)
@@ -330,17 +331,19 @@ ax[1, 1].set_title("4f  arg V_ref = arg gᵢ − arg gⱼ", loc="left"); cbar(fi
 for a in ax[1, :2]:
     a.set_xlabel("antenna j"); a.set_ylabel("antenna i")
 a = ax[1, 2]
-row = V_ref[0, 1:][cnt[:nant - 1] > 0]                                  # first row (VRefFirstRowEmbedding input)
-gg = (g[0] * g[1:].conj())[cnt[:nant - 1] > 0]
+r = settings.REF_ANT[0]
+cols = settings.UNCAL_ANT[obs[r, settings.UNCAL_ANT]]                   # VRefFirstRowEmbedding input
+row = V_ref[r, cols]                                                    # reference row, uncalibrated j
+gg = g[r] * g[cols].conj()
 a.plot(np.angle(gg), np.angle(row), "o", ms=3, color=BLUE)
 a.plot([-np.pi, np.pi], [-np.pi, np.pi], color=INK2, lw=1)
-a.set_xlabel("arg(g₀ gⱼ*)  [true gains]"); a.set_ylabel("arg V_ref[0, j]")
-a.set_title(f"4g  first row of V_ref: {len(row)} observed baselines", loc="left"); a.grid(True, color=GRID, lw=0.6)
+a.set_xlabel("arg(g_r gⱼ*)  [true gains]"); a.set_ylabel("arg V_ref[r, j]")
+a.set_title(f"4g  reference row of V_ref (r = {r}): {len(row)} uncalibrated j", loc="left"); a.grid(True, color=GRID, lw=0.6)
 a = ax[1, 3]
 a.plot(np.abs(gg) * A_exp, np.abs(row), "o", ms=3, color=BLUE)
 lim = [0, max(np.abs(row).max(), (np.abs(gg) * A_exp).max()) * 1.05]
 a.plot(lim, lim, color=INK2, lw=1)
-a.set_xlabel("|g₀ gⱼ*| × Σ calibrator / N  [mK]"); a.set_ylabel("|V_ref[0, j]| [mK]")
+a.set_xlabel("|g_r gⱼ*| × Σ calibrator / N  [mK]"); a.set_ylabel("|V_ref[r, j]| [mK]")
 a.set_title("4h  amplitude check", loc="left"); a.grid(True, color=GRID, lw=0.6)
 fig.savefig(OUT / "04_reference.png", dpi=110)
 plt.close(fig)

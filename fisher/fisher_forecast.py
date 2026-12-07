@@ -106,8 +106,9 @@ DERIV_SEED0  = 7000        # base seed for the common-random-number batches
 # Central finite-difference steps, in the SAME order as theta:
 #   [log10(A), n1, n2, log10(k_break)]   (log-space steps for A and k_break)
 # k_break: P(k) has a kink there, so a mode crossing it within ±h makes the difference step-
-# dependent; 0.0125 keeps grad(h) vs grad(h/2) below FD_CONV_TOL.
-FD_STEPS     = np.array([0.025, 0.025, 0.025, 0.0125])
+# dependent; 0.0125 kept grad(h) vs grad(h/2) below FD_CONV_TOL for the earlier truth
+# (log10 k_break = -0.8, full array); the convergence check below warns if it does not now.
+FD_STEPS     = np.array([0.0125, 0.0125, 0.0125, 0.0125])
 # Convergence check: also evaluate the gradient at h/2 and compare. A central
 # difference has O(h^2) truncation error, so a large grad(h) vs grad(h/2) change flags
 # an unconverged step. Costs an extra 4*2 model-mean evals; set False to skip.
@@ -133,7 +134,7 @@ device = model.device
 # True parameters and simulators — shared with the SBI pipeline
 # ---------------------------------------------------------------------------
 # True gains are FIXED here (not forecast): same true_z as scripts/gen_mock_data.py.
-true_z = settings.true_z(model.N_UNKNOWN)                     # (1, 2 N_UNKNOWN)
+true_z = settings.true_z(model.N_UNCAL)                     # (1, 2 N_UNCAL)
 true_log_A, true_n1, true_n2, true_log_k_break = settings.TRUE_PW
 
 # Fiducial (and the fixed true gains) must lie inside the config.yml priors
@@ -150,7 +151,7 @@ foreground  = settings.SCIENCE_FOREGROUND_FLUX * model.BEAM_CENTRE_GAUSSIAN   # 
 # ---------------------------------------------------------------------------
 # FIXED gains  ->  UV sampling maps are constant across all realizations
 # ---------------------------------------------------------------------------
-true_gains = func.theta_to_gains(true_z.to(device), settings.KNOWN_ANT)   # (1, 2*nant)
+true_gains = func.theta_to_gains(true_z.to(device))   # (1, 2*nant)
 stacked_uv = model.uv_maps(true_gains)                   # (1, 2, 128, 128), fixed
 unit_uv    = model.UNIT_UV                               # (1, 2, 128, 128), fixed
 
@@ -189,7 +190,8 @@ def band_powers(delta_batch: torch.Tensor) -> torch.Tensor:
     uvimage  = func.image_to_uv(image)                   # (b, 128, 128) complex, FFT order
 
     tracked  = func.apply_uv_sampling(stacked_uv, uvimage)             # (b, 2, H, W)
-    # Normalise by the unit (all-gain) UV map. Unsampled cells have unit_uv == 0;
+    # Normalise by the unit-gain UV map (g = 1, off antennas g = 0: integrations of the
+    # baselines between antennas that are on). Unsampled cells have unit_uv == 0;
     # guard the division so no NaN/inf is ever created (cleaner than .nan_to_num after).
     sampled  = unit_uv.abs() > 0
     safe_uv  = torch.where(sampled, unit_uv, torch.ones_like(unit_uv))

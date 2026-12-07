@@ -13,6 +13,8 @@ This module has no heavy imports, so notebooks can use it cheaply:
 
 from pathlib import Path
 
+import numpy as np
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -47,11 +49,18 @@ HELIUM_Y = 0.2454       # primordial helium mass fraction Y_p
 # (not shipped here; see README "Cosmology and the tracks file"): they are gridded with
 # D_c(9) = 9400.70 Mpc, as functionlistnew.comoving_distance gives.
 
-# Antenna layout: [reference g_0 = 1] + [unknown antennas, from z] + [KNOWN_ANT with g = 1]
-#   → z has 2 * (n_ant - 1 - KNOWN_ANT) parameters (212 for AA*: 307 antennas, 106 unknown).
-# Changing KNOWN_ANT: the z prior list in config.yml must have 2 * (n_ant - 1 - KNOWN_ANT)
-# entries (checked by scripts/gen_mock_data.py and the tests).
-KNOWN_ANT = 200
+# Antenna layout: indices of each antenna type. Together they must cover 0 .. n_ant-1 exactly once.
+#   reference     g = 1 + 0j
+#   known         g = 1 + 0j
+#   uncalibrated  g = (1 + Re z) + Im z j, z in UNCAL_ANT order → z has 2 * len(UNCAL_ANT) parameters
+#   off           g = 0        (switched off: their baselines carry no signal and no integrations)
+# Default for AA* (307 antennas): reference 0, uncalibrated 1-106, off 107-306, none known → 212.
+# Changing the layout: the z prior list in config.yml must have 2 * len(UNCAL_ANT) entries
+# (checked by scripts/gen_mock_data.py and the tests).
+REF_ANT   = np.array([0])
+KNOWN_ANT = np.array([], dtype=int)
+UNCAL_ANT = np.arange(1, 107)
+OFF_ANT   = np.arange(107, 307)
 
 # ---------------------------------------------------------------------------
 # Thermal noise
@@ -92,26 +101,27 @@ TRUE_Z_SEED  = 99       # true gain perturbations: N(0, TRUE_Z_SCALE^2) per Re /
 TRUE_Z_SCALE = 0.3
 # Broken power law [log10(A), n1, n2, log10(k_break)]:
 #   P(k) = A (k / k_break)^n1  (k <= k_break),  A (k / k_break)^n2  (k > k_break)
-# k_break ≈ 0.16 Mpc^-1 = 0.20 k_Nyquist; k-bins with data span k ≈ 0.013-1.06 Mpc^-1,
-# so there are bins on both sides of the break. This truth gives a pixel rms σ_δ = 0.31,
-# σ_T = 8.2 mK (δ < -1 in 0.06 % of pixels): the upper end of a z ≈ 9 21-cm slice at 4 Mpc.
-TRUE_PW         = (1.0, -0.5, -2.0, -0.8)
+# k_break = 0.10 Mpc^-1. With the default antenna layout (antennas 0-106 on) the k-bins with
+# data span k ≈ 0.013-0.33 Mpc^-1 in both UV subsets (29 bins each): the break leaves ~1 decade
+# below it (~100 sampled modes per subset) and ~0.5 decade above (~900 modes). This truth gives
+# a pixel rms σ_δ = 0.21, σ_T = 5.7 mK (δ < -1 in ~1e-6 of pixels) for a z ≈ 9 slice at 4 Mpc.
+TRUE_PW         = (1.0, -0.5, -2.0, -1.0)
 TRUE_FIELD_SEED = 54    # seed of the true density-field realisation
 PW_NAMES        = ("log10_A", "n1", "n2", "log10_k_break")
 
 
-def true_z(n_unknown_ant: int):
+def true_z(n_uncal_ant: int):
     """
-    True gain perturbations (1, 2 * n_unknown_ant), float32 tensor on the CPU.
+    True gain perturbations (1, 2 * n_uncal_ant), float32 tensor on the CPU.
 
     Drawn from a private generator, so the global torch RNG is left untouched; identical to
-    `torch.manual_seed(TRUE_Z_SEED); torch.randn(1, 2 * n_unknown_ant) * TRUE_Z_SCALE`.
-    The draw depends on its length: changing KNOWN_ANT gives different true gains for every
+    `torch.manual_seed(TRUE_Z_SEED); torch.randn(1, 2 * n_uncal_ant) * TRUE_Z_SCALE`.
+    The draw depends on its length: changing the antenna layout gives different true gains for every
     antenna, not a truncation of the previous ones.
     """
     import torch
     gen = torch.Generator().manual_seed(TRUE_Z_SEED)
-    return torch.randn(1, 2 * n_unknown_ant, generator=gen) * TRUE_Z_SCALE
+    return torch.randn(1, 2 * n_uncal_ant, generator=gen) * TRUE_Z_SCALE
 
 
 def check_truth_inside_priors(z_values) -> None:

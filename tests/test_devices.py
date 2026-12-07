@@ -118,7 +118,7 @@ class TestCPUvsGPU(unittest.TestCase):
         subsets = func.split_indices(padded.shape[0], settings.N_SUBSETS)
         cls.cfg = {dev: func.SimulationConfig(nant=nant, padded=padded.to(dev), subsetindex=subsets, device=dev)
                    for dev in ("cpu", "cuda")}
-        cls.gains = func.theta_to_gains(torch.tensor(np.load(DATA / "true_z.npy")), settings.KNOWN_ANT)
+        cls.gains = func.theta_to_gains(torch.tensor(np.load(DATA / "true_z.npy")))
         gen = torch.Generator().manual_seed(0)
         cls.images = torch.randn(3, settings.N_PIX, settings.N_PIX, generator=gen)
 

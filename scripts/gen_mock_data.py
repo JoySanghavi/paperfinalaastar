@@ -17,7 +17,7 @@ Writes to data/:
     S_obs.npy             (N, N) complex     science sky matrix
     V_dense_obs.npy       (N, N) complex     science visibilities G S G† (noise-free)
   Truth
-    true_z.npy            (1, 2 N_unknown)   gain perturbations
+    true_z.npy            (1, 2 N_uncal)     gain perturbations
     true_pw.npy           (1, 4)             [log10(A), n1, n2, log10(k_break)]
     true_delta.npy        (1, H, W)          density contrast
     true_k.npy            (n_bins,)          k-bin centres [Mpc^-1]
@@ -55,12 +55,13 @@ def to_numpy(x):
 # ---------------------------------------------------------------------------
 # Truth
 # ---------------------------------------------------------------------------
-true_z  = settings.true_z(model.N_UNKNOWN)                       # (1, 2 N_UNKNOWN) CPU tensor
+true_z  = settings.true_z(model.N_UNCAL)                       # (1, 2 N_UNCAL) CPU tensor
 true_pw = np.array([settings.TRUE_PW])                           # (1, 4)
 settings.check_truth_inside_priors(true_z[0].tolist())
 
 print(f"Padded tensor : {tuple(model.padded.shape)}  (nant = {model.NANT}, "
-      f"unknown = {model.N_UNKNOWN}, known = {settings.KNOWN_ANT})")
+      f"reference = {len(settings.REF_ANT)}, uncalibrated = {model.N_UNCAL}, "
+      f"known = {len(settings.KNOWN_ANT)}, off = {len(settings.OFF_ANT)})")
 print(f"Grid          : {settings.N_PIX} px, {settings.BOX_SIZE} Mpc;  NOISE_STD = {settings.NOISE_STD};  "
       f"device = {model.device}")
 

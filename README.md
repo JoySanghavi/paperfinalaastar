@@ -18,12 +18,12 @@ independent check of the power-spectrum errors.
 | Sky grid | 128 × 128 pixels over 512 cMpc (4 Mpc pixels); UV tracks pre-computed in `src/paddedAAstar_4_30_9_128_512.pth` |
 | Science sky | 21-cm brightness temperature T_b = 26.60 (1 + δ) mK (Planck 2018, z = 9, fully neutral, T_S ≫ T_CMB), δ a Gaussian field with a broken power law |
 | Cosmology | Planck 2018: h = 0.674, Ω_m = 0.315, Ω_b = 0.0492, Y_p = 0.2454 (`src/settings.py`); D_c(9) = 9401 Mpc |
-| Parameters | `pw` = [log10 A, n1, n2, log10 k_break] (power spectrum); `z` = 212 numbers, the gains g = 1 + z of 106 unknown stations (station 0 is the reference, g_0 = 1; 200 stations have known g = 1) |
+| Parameters | `pw` = [log10 A, n1, n2, log10 k_break] (power spectrum); `z` = 212 numbers, the gains g = 1 + z of 106 uncalibrated stations (station 0 is the reference, g = 1; no known stations, g = 1; stations 107–306 are off, g = 0; layout in `src/settings.py`) |
 | Calibrator | a point-like source (0.3 px Gaussian, 2.7 mK) at the beam centre with a known model |
 | Observations | `V_ref` (calibrator visibilities, 307 × 307) and `pk_obs` (P(k) of the dirty science image, 2 UV subsets × 50 k-bins) |
 | Noise | thermal noise is implemented but **off** (`NOISE_STD = 0`); see [Thermal noise](#thermal-noise) |
 | falcon | `config.yml` is written for **falcon-sbi 0.5.x** (checked with 0.5.1); it no longer runs on 0.4.1. See [falcon version](#falcon-version) |
-| Status | `output/run_04` was trained at the previous truth and priors, before the switch to Planck 2018 and the first-principles T_b, with falcon 0.4.1; retrain for a run of the current set-up. See [Results so far](#results-so-far-run_04) |
+| Status | Training runs go to `output/<run>/`, named by you (the notebooks and tests take the folder name, see [Typical workflows](#typical-workflows)). The [results below](#results-of-an-earlier-run) are from an earlier run at the previous truth and priors (falcon 0.4.1); a run of the current set-up (antenna layout, k_break = 0.10 Mpc⁻¹) gives the current numbers |
 
 ---
 
@@ -56,12 +56,13 @@ fisher/                  independent Fisher forecast of the pw errors (fixed, kn
   fisher_forecast.py     Monte-Carlo covariance + gradients of the band powers -> fisher_results.npz
   fisher_config.py       the forecast knobs (DATA_SPACE, FISHER, WITH_PRIOR), shared
   fisher_assembly.py     the Fisher-matrix maths, shared by the script and the notebook
-  fisher_analysis.ipynb  checks of the forecast and the comparison with the SBI posterior of run_04
+  fisher_analysis.ipynb  checks of the forecast and the comparison with the SBI posterior of a run
+                         (RUN_NAME in its first code cell)
   fisher_results.npz     the stored forecast
 
 notebooks/               analysis
-  plot_posteriors.ipynb  posterior of run_04: corner plots, gain marginals and accuracy,
-                         buffer/posterior GIFs
+  plot_posteriors.ipynb  posterior of a run (RUN_NAME in its first cell): corner plots, gain
+                         marginals and accuracy, buffer/posterior GIFs
   imageanalysis.ipynb    image reconstruction from the observed UV maps (true / no / self-cal gains)
   reference_calibrator.ipynb   how much of the calibrator each baseline sees, for several widths
   noise.ipynb            radiometer equation -> NOISE_STD for settings.py; signal vs noise in pk_obs
@@ -74,17 +75,15 @@ notebooks/               analysis
 
 figures/                 figures of scripts/ and notebooks/ (pipeline_plots/, calibrator, S_ref)
 tests/                   unittest suite, see [Tests](#tests)
-output/run_04/           the falcon run: config.yml, graph/ (trained networks, logs), samples/
-                         (posterior and training-buffer samples), wandb/, the analysis plots.
-                         Made with falcon 0.4.1, so its config.yml is in the old format.
-                         NOT in the git repository (see below)
+output/<run>/            falcon runs, one folder each, named by you: config.yml, graph/ (trained
+                         networks, logs), buffer/ (training-buffer snapshots), samples/posterior/,
+                         wandb/, the analysis plots. NOT in the git repository (see below)
 ```
 
-**`output/` is not version-controlled** (`.gitignore`; `run_04` is 1.9 GB). A fresh clone has the
-simulator, `data/`, the Fisher bundle and the figures, but no trained run: `TestRun04` is skipped,
-and `notebooks/plot_posteriors.ipynb`, `fisher/fisher_analysis.ipynb` (its SBI comparison) and the
-numbers in [Results so far](#results-so-far-run_04) need a run — either a copy of `output/run_04`
-from the original machine or a new `falcon launch`.
+**`output/` is not version-controlled** (`.gitignore`; a run is several GB). A fresh clone has the
+simulator, `data/`, the Fisher bundle and the figures, but no trained run: `TestRun` is skipped,
+and `notebooks/plot_posteriors.ipynb` and `fisher/fisher_analysis.ipynb` (its SBI comparison) need a
+run — either a copy of a run folder from the original machine or a new `falcon launch`.
 
 ---
 
@@ -102,7 +101,7 @@ pw ──► df ──► bt ──► image ──► uvimage ──┘        
 
 | Node | Class | What it is |
 |---|---|---|
-| gains | `GainsFromZ` | station gains: g_0 = 1, 1 + z for the 106 unknown, 1 for the 200 known |
+| gains | `GainsFromZ` | station gains: 1 for reference and known, 1 + z for the 106 uncalibrated, 0 for the 200 off |
 | stacked_uv | `UVTracksFromGains` | for each of the 2 UV subsets: Σ over baselines and track of t · g_i g_j* per UV pixel |
 | df / bt / image | `DensityFromPw` / `BrightnessFromDensity` / `SkyImageFromBrightness` | δ from the power spectrum, then T_b = 26.60 (1 + δ) mK |
 | uvimage | `UVSkyFromImage` | Fourier transform of the sky, phase centre at the beam centre |
@@ -123,17 +122,23 @@ The instrument appears in two equivalent forms:
   along the mirrored track at −u (as the UV maps grid it); for a real sky S comes out Hermitian to
   FFT round-off without being forced to. The noise of (j, i) is the conjugate of (i, j)'s: it is the
   same correlator product. The gains are constant over the 4 h, so V[i, j] = g_i S[i, j] g_j* exactly. `S_ref` is the calibrator through this path; with
-  S_ref known, the first row V_ref[0, j] = S_ref[0, j] conj(g_j) fixes every unknown gain.
+  S_ref known, the reference row V_ref[r, j] = S_ref[r, j] conj(g_j) (r in `REF_ANT`, g_r = 1)
+  fixes every uncalibrated gain.
+
+Off stations (`OFF_ANT`) are switched off in both paths: their baselines have g_i g_j* = 0 and
+add no integrations, so they carry no signal and no noise and do not count in the normalisation.
 
 20 246 of the 46 971 baselines are longer than the box resolves (≳ 2.5 km) and never land on the
-grid; 26 725 are observed, covering 76.5 % of the 128² UV cells.
+grid; 26 725 land on it, covering 76.5 % of the 128² UV cells with every station on. With the
+default layout (stations 107–306 off) 5 671 baselines are observed — all pairs among stations
+0–106 — covering 11.8 % of the cells; the k-bins with data span 0.013–0.33 Mpc⁻¹.
 
 ### 2. What falcon learns (`config.yml`)
 
 | Stage | Posterior | Data | Estimator | Embedding |
 |---|---|---|---|---|
-| 1 — calibration | q(z \| V_ref) | calibrator visibilities | full-covariance Gaussian (`GaussianFullCov`) | `VRefFirstRowEmbedding`: [Re, Im] of the 106 observed first-row baselines to the unknown stations |
-| 2 — science | q(pw \| pk_obs, V_ref) | P(k) of the dirty image + V_ref | normalising flow (MAF) | `PkVRefEmbedding`: MLP(log10 pk_obs) + [log\|V\|, cos, sin] of the V_ref first row |
+| 1 — calibration | q(z \| V_ref) | calibrator visibilities | full-covariance Gaussian (`GaussianFullCov`) | `VRefFirstRowEmbedding`: [Re, Im] of the 106 observed reference-row baselines to the uncalibrated stations |
+| 2 — science | q(pw \| pk_obs, V_ref) | P(k) of the dirty image + V_ref | normalising flow (MAF) | `PkVRefEmbedding`: MLP(log10 pk_obs) + [log\|V\|, cos, sin] of the V_ref reference row |
 
 Both are trained together on simulations drawn from the priors in `config.yml` (uniform; pw
 ranges in the comments there, z ∈ [−1, 1]) and then sampled at the mock observation of `data/`.
@@ -141,8 +146,8 @@ Stage 2 sees V_ref so that it can account for the gains without being given them
 
 ### 3. The mock observation (`scripts/gen_mock_data.py`)
 
-The truth lives in `src/settings.py`: `TRUE_PW = (1.0, −0.5, −2.0, −0.8)` (pixel rms σ_δ = 0.31,
-σ_T = 8.2 mK, k_break = 0.16 Mpc⁻¹), the density-field
+The truth lives in `src/settings.py`: `TRUE_PW = (1.0, −0.5, −2.0, −1.0)` (pixel rms σ_δ = 0.21,
+σ_T = 5.7 mK, k_break = 0.10 Mpc⁻¹, inside the sampled k-range 0.013–0.33 Mpc⁻¹), the density-field
 seed `TRUE_FIELD_SEED = 54`, and gain perturbations z ~ N(0, 0.3²) (seed 99). The script runs the
 same graph nodes falcon trains on and writes the observed `pk_obs.npy`, `V_ref_obs.npy`, the
 intermediate products (`x_obs`, `obsx_obs`, `image`, `S_ref`, `S_obs`, `V_dense_obs`) and the truth
@@ -154,21 +159,24 @@ intermediate products (`x_obs`, `obsx_obs`, `image`, `S_ref`, `S_obs`, `V_dense_
 same instrument with the **true, fixed gains**, and builds the covariance of the band powers of
 both UV subsets (concatenated, the `pk_obs` Stage 2 sees) and their gradients (finite differences
 with common random numbers) — the Gaussian Cramér–Rao bound on pw from the same data.
-If the gains are recoverable (noise off), the SBI posterior widths should match it. At the current
-truth it gives σ = 0.057 (log10 A), 0.143 (n1), 0.034 (n2), 0.031 (log10 k_break), data only.
+If the gains are recoverable (noise off), the SBI posterior widths should match it. The stored
+`fisher_results.npz` predates the antenna layout and the k_break = 0.10 truth: re-run
+`fisher/fisher_forecast.py` for the σ of the current set-up.
 
-The pw priors (`config.yml`) are sized from this forecast and from the field's pixel rms
-σ_δ(pw) = (Σ_k P(k) / (dx dy N²))^½, which is exact and needs no simulation: the truth is ≥ 5.3 σ from
-every edge, each prior ≥ 14 σ wide, and every prior draw has σ_δ < 1 (worst corner 0.96, 2 % of draws
-above 0.5), so δ stays physical (δ ≥ −1 for almost every pixel); σ_T spans 0.6–10.7 mK (5–95 %).
+The pw priors (`config.yml`) are sized from the forecast and from the field's pixel rms
+σ_δ(pw) = (Σ_k P(k) / (dx dy N²))^½: every prior draw has σ_δ < 1 (worst corner 0.95, 1 % of draws
+above 0.5), so δ stays physical (δ ≥ −1 for almost every pixel); σ_T spans 0.4–9.6 mK (5–95 %).
+The log10 k_break prior [−1.5, −0.5] (0.03–0.32 Mpc⁻¹) lies inside the sampled k-range, truth in
+the middle. How many Fisher σ the priors span is to be re-checked with the new forecast (the
+earlier set-up had the truth ≥ 5.3 σ from every edge).
 
 ---
 
-## Results so far (`run_04`)
+## Results of an earlier run
 
-> `run_04` was trained at the **previous truth** (−1.8, −2.0, −3.0, −0.3) with the previous priors,
-> tracks and T_b, and with falcon 0.4.1; the numbers below describe that set-up, not the current one, and
-> `tests/test_scripts.py` (`TestRun04`) fails until a run of the current `config.yml` replaces it.
+> **Historical.** These numbers come from an earlier run (then called `run_04`; its output folder has
+> since been replaced) trained at the **previous truth** (−1.8, −2.0, −3.0, −0.3) with the previous
+> priors, tracks and T_b, and with falcon 0.4.1. They describe that set-up, not the current one.
 
 **Power spectrum (Stage 2)** — `fisher/fisher_analysis.ipynb`, `notebooks/plot_posteriors.ipynb`:
 
@@ -201,7 +209,7 @@ reconstruction error is 0.132 (limited by the 23.5 % unsampled UV cells); ignori
 
 All commands run from the project root. The environment is the conda env `paperenv` (Python 3.14,
 torch 2.14.1 + CUDA 13.0, falcon-sbi 0.5.1, sbi, wandb, numpy, scipy, matplotlib, pyyaml, corner,
-pandas, jupyter / nbclient), pinned in `environment.yml`. `run_04` was trained in an older env
+pandas, jupyter / nbclient), pinned in `environment.yml`. Earlier runs were trained in an older env
 (`newfalcongaincal`: Python 3.12, torch 2.5.1 + CUDA 12.4, falcon-sbi 0.4.1), which cannot run the
 current `config.yml`.
 
@@ -246,18 +254,22 @@ The embedding (`_target_` / `_input_`), node keys (`parents`, `evidence`, `obser
 `sample_chunk_size`), priors, logging and the simulator classes in `src/model.py` are unchanged.
 falcon 0.5 rejects unknown `paths` and `buffer` keys and unknown estimator arguments with an error.
 
-`falcon launch -o output/run_XX` resumes from the `config.yml` saved in that run directory, so an
-old run such as `run_04` cannot be resumed with falcon 0.5. Start a new run.
+`falcon launch -o output/<run>` resumes from the `config.yml` saved in that run directory, so a
+run made with falcon 0.4.1 cannot be resumed with falcon 0.5. Start a new run.
 
 ### Typical workflows
 
 * **Change the set-up** (grid, noise, antennas, calibrator, truth): edit `src/settings.py`; keep
-  the priors in `config.yml` consistent (the `z` list has 2 × unknown-antenna entries, the truth
+  the priors in `config.yml` consistent (the `z` list has 2 × `len(UNCAL_ANT)` entries, the truth
   must lie inside the priors — the tests check both); run `python scripts/gen_mock_data.py`; run
   the tests; train a new run. A different array, track, integration time, z or grid needs a new
   tracks file (`settings.PADDED_PATH`).
-* **Analyse a run**: set `RUN_NAME` in `notebooks/plot_posteriors.ipynb` (it refuses a run whose
-  graph / buffer / sampling settings differ from `config.yml`), then `fisher/fisher_analysis.ipynb`.
+* **Analyse a run**: set `RUN_NAME` (your output folder: a name under `output/` or a path) in the
+  first code cell of `notebooks/plot_posteriors.ipynb`, then of `fisher/fisher_analysis.ipynb`. The
+  notebooks do not compare the run's config with `config.yml`: pick a run that matches `data/`.
+* **Check a run with the tests**: `tests/test_scripts.py` (`TestRun`) checks the latest run under
+  `output/` by default and prints which one (`TestRun: using ...`); set `RUN_NAME` at the top of that
+  file to check another.
 * **Do not regenerate `data/` for an existing run**: a run conditions on the `data/` it was trained
   with.
 
@@ -286,10 +298,10 @@ old run such as `run_04` cannot be resumed with falcon 0.5. Start a new run.
    falcon graph                                  # cheap check that every node builds
    falcon launch                                 # -> new output/run_XX
    ```
-5. **Analyse**: set `RUN_NAME` to the new run in `notebooks/plot_posteriors.ipynb` and
-   `fisher/fisher_analysis.ipynb` and run them; point `RUN` in `tests/test_scripts.py` at the new run;
-   run the slow tests (`RUN_SLOW=1 ...`, see [Tests](#tests)); update
-   [Results so far](#results-so-far-run_04) and the Status line at the top.
+5. **Analyse**: set `RUN_NAME` to the new run's folder in `notebooks/plot_posteriors.ipynb` and
+   `fisher/fisher_analysis.ipynb` and run them; run the tests (`TestRun` takes the latest run, or
+   `RUN_NAME` in `tests/test_scripts.py`) and the slow tests (`RUN_SLOW=1 ...`, see [Tests](#tests));
+   replace the [earlier results](#results-of-an-earlier-run) and the Status line at the top.
 
 ---
 
@@ -343,7 +355,7 @@ Neither that tools21cm copy nor the conversion notebook is kept in this folder; 
 needs tools21cm 2.4.3 with those constants. Recomputing the tracks from `src/skalow_AAstar_layout.txt`
 with this recipe reproduced `src/paddedAAstar_4_30_9_128_512.pth` bit for bit (checked 2026-10-14). The
 earlier file, made with tools21cm's defaults (h = 0.7, Ω_m = 0.27, c = 3.0 × 10⁵ km/s, ν21 = 1420 MHz,
-D_c(9) = 9566.75 Mpc), had every baseline 1.8 % too close to the centre; `output/run_04` was trained with it.
+D_c(9) = 9566.75 Mpc), had every baseline 1.8 % too close to the centre; the [earlier run](#results-of-an-earlier-run) was trained with it.
 Other properties of the tracks: hour angle −2 h … +2 h about transit (15°/h), declination −30°
 (tools21cm's default), baseline (i, j) = (r_i − r_j) / λ in `itertools.combinations` order
 (= `torch.triu_indices`), nearest-cell gridding, negative indices wrapped (FFT order).
@@ -366,8 +378,7 @@ exception: torch draws **different random numbers on CPU and GPU for the same se
   `notebooks/Antennaedebug.ipynb`, `tests/test_devices.py`) name both devices;
   `plot_posteriors` draws truth-seed fields on the device of `data/`;
 * Monte-Carlo results (the Fisher forecast, noise realisations) differ between devices at the
-  Monte-Carlo level: a CPU re-run of `fisher_forecast.py` gives sigmas within ~3 % of the stored
-  bundle, which was not made on this CPU (most likely on a GPU).
+  Monte-Carlo level (~3 % in the Fisher sigmas, measured for an earlier set-up).
 
 `tests/test_devices.py` checks that the simulator reproduces `data/` from the stored truth on
 whatever device it runs, and, on a GPU node, that CPU and GPU agree component by component. If the
@@ -387,9 +398,9 @@ Nothing in the project is written by the tests (scripts and notebooks run with t
 
 | File | What it checks |
 |---|---|
-| `test_pipeline.py` | the simulator: config (targets, parents, priors vs truth), FFT conventions (phase centre, round trip, FFT-ordered tracks), sky model (Hermitian modes, measured P(k) = analytic), UV path (exact sampling with unit gains, Hermitian x, real DC-free dirty images, PSF at the beam centre), noise (Hermitian, std ∝ 1/√n, zero where unobserved), reference path (S_ref flat, V_ref = g S g*, gains recoverable from the first row), embeddings, and that `data/*.npy` come from the current code |
+| `test_pipeline.py` | the simulator: config (targets, parents, priors vs truth), FFT conventions (phase centre, round trip, FFT-ordered tracks), sky model (Hermitian modes, measured P(k) = analytic), UV path (exact sampling with unit gains, Hermitian x, real DC-free dirty images, PSF at the beam centre), noise (Hermitian, std ∝ 1/√n, zero where unobserved and on off baselines), reference path (S_ref flat, V_ref = g S g*, gains recoverable from the reference row), embeddings, and that `data/*.npy` come from the current code |
 | `test_devices.py` | the simulator reproduces `data/` from the stored truth on the current device; the seeded truth is reproduced on the device that made `data/`; on a GPU node, CPU and GPU agree for every deterministic component |
-| `test_scripts.py` | `gen_mock_data.py` reproduces `data/` exactly; `plot_pipeline.py` passes all its checks; `plot_reference.py` sees the calibrator on every observed baseline; `output/run_04` used the current `config.yml` and has complete posterior samples inside the priors |
+| `test_scripts.py` | `gen_mock_data.py` reproduces `data/` exactly; `plot_pipeline.py` passes all its checks; `plot_reference.py` sees the calibrator on every observed baseline; `TestRun`: a training run has its complete posterior samples, inside the priors of the run's own `config.yml`. The run is `RUN_NAME` at the top of the file; `None` (default) = the latest run under `output/`. The run used is printed (`TestRun: using ...`) |
 | `test_fisher.py` | the Fisher maths on a synthetic case with a known answer (Hartlap debiasing over many small surveys, Percival m1 against a hand-computed value, prior, covariance terms, pseudo-inverse fallback); the knobs vs `config.yml`; the stored bundle is complete, records its knobs, has converged linear and log gradients (d ln P / d log10 A = ln 10) and is reproduced exactly by the shared assembly code |
 | `test_slow.py` (opt-in) | every notebook runs top to bottom; `fisher_forecast.py` runs and agrees with the stored bundle to Monte-Carlo precision |
 
@@ -397,29 +408,32 @@ Nothing in the project is written by the tests (scripts and notebooks run with t
 
 ## Notes and known limitations
 
-* **First-row embedding.** Stage 1 uses only the first row of V_ref, and of it only the baselines to
-  the unknown stations (106 of the 230 observed). With `KNOWN_ANT = 200` every unknown station has
-  such a baseline. If you lower `KNOWN_ANT`, check this again (with 100 known, stations 201–206 had
-  none and stayed at the prior); `VRefUpperTriEmbedding` uses all 26 725 observed baselines.
-* **Constant inputs and CPU vs GPU.** The 124 first-row baselines to known stations equal
-  S_ref[0, j] in every simulation, and their float32 values differ by ~1e-9 between CPU and GPU.
-  `GaussianFullCov` divides each input by its training std, floored at √`min_var`; with
-  `min_var = 1e-20` a constant feature was divided by 1e-10. In `output/run_01` (data made on the
-  CPU, trained on the GPU) that turned the rounding difference into a ~50σ input at the
-  observation: the network ignored V_ref there, the proposal stayed at z ≈ 0 and the z posterior
-  was uncorrelated with the truth. The embedding now drops those baselines and `min_var = 1e-6`
-  (std floor 1e-3; the informative features have std ≈ 1.2e-2). Still, make `data/` and train on
-  the same kind of device where you can.
-* **Outer stations.** Stations with index ≥ 200 have a median of 2 % of their baselines observed;
-  49 % of the baselines involving a known-gain station are unobserved.
+* **Reference-row embedding.** Stage 1 uses only the reference row of V_ref (r in `REF_ANT`), and
+  of it only the baselines to the uncalibrated stations: 106 of the 230 reference-row baselines in
+  the tracks (the other 124 go to off stations and are 0). With the default layout (uncalibrated
+  1–106) every uncalibrated station has such a baseline. If you add uncalibrated stations, check
+  this again (with uncalibrated 1–206, stations 201–206 had none and stayed at the prior);
+  `VRefUpperTriEmbedding` uses all 5 671 observed baselines between stations that are on.
+* **Constant inputs and CPU vs GPU** (history, `output/run_01`, old layout with 200 known
+  stations). The 124 first-row baselines to known stations equalled S_ref[0, j] in every
+  simulation, and their float32 values differ by ~1e-9 between CPU and GPU. `GaussianFullCov`
+  divides each input by its training std, floored at √`min_var`; with `min_var = 1e-20` a constant
+  feature was divided by 1e-10. In `run_01` (data made on the CPU, trained on the GPU) that turned
+  the rounding difference into a ~50σ input at the observation: the network ignored V_ref there,
+  the proposal stayed at z ≈ 0 and the z posterior was uncorrelated with the truth. The embedding
+  drops baselines to known stations and `min_var = 1e-6` (std floor 1e-3; the informative features
+  have std ≈ 1.2e-2). Still, make `data/` and train on the same kind of device where you can.
+* **Unequal UV subsets.** The two subsets split all 46 971 baselines by index (first / second half
+  of the `triu` order), not only the observed ones. With stations 107–306 off, subset 0 (first
+  station 0–89) holds 5 535 of the 5 671 observed baselines and subset 1 only 136 (among stations
+  90–106), so subset 1 has fewer baselines per UV cell.
 * **Gain errors only partly average out in the UV maps.** Each UV pixel holds the
   integration-weighted mean of g_i g_j* over the baselines that land in it, so zero-mean errors
-  partly cancel — well in the dense centre, poorly at the coverage edge, where few baselines
-  contribute and the mean of |g|² (1.25 for the true gains) exceeds |mean g|² (1.02). For the mock
-  observation this biases pk_obs of subset 0 (baselines of stations 0–89, almost all touching an
-  unknown station) by +8–30 % at k ≈ 0.19–0.30 Mpc⁻¹ and up to ×2.3 near k ≈ 0.74, and subset 1 by
-  0 to −10 % (`notebooks/codetest.ipynb`, section 9). The bias is scale-dependent and degenerate with the
-  P(k) shape; Stage 2 sees `V_ref` so that it can undo it.
+  partly cancel — well in the dense centre, poorly at the coverage edge and in subset 1, where few
+  baselines contribute and the mean of |g|² exceeds |mean g|². This biases pk_obs relative to
+  perfect gains in a scale-dependent way (`notebooks/codetest.ipynb`, section 9, gives the ratio
+  per k-bin for the mock observation); the bias is degenerate with the P(k) shape, and Stage 2 sees
+  `V_ref` so that it can undo it.
 * **2D, single channel.** The sky is one 2D slice (one 227 kHz channel at 4 Mpc depth); a real
   power-spectrum measurement averages many channels.
 * **Fisher forecast with noise.** `fisher_forecast.py` adds the same thermal noise as the SBI

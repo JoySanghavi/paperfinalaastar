@@ -62,7 +62,7 @@ class _NoiseOverride:
 
 
 def true_gains_np():
-    return model.GainsFromZ().simulate_batch(1, to_np(settings.true_z(model.N_UNKNOWN)))
+    return model.GainsFromZ().simulate_batch(1, to_np(settings.true_z(model.N_UNCAL)))
 
 
 # ===========================================================================
@@ -98,21 +98,21 @@ class TestConfig(unittest.TestCase):
                     self.assertTrue((ROOT / node["observed"]).exists(), node["observed"])
 
     def test_z_prior_size_matches_antennas(self):
-        self.assertEqual(len(self.graph["z"]["simulator"]["priors"]), 2 * model.N_UNKNOWN)
+        self.assertEqual(len(self.graph["z"]["simulator"]["priors"]), 2 * model.N_UNCAL)
 
     def test_truth_inside_priors(self):
-        settings.check_truth_inside_priors(settings.true_z(model.N_UNKNOWN)[0].tolist())
+        settings.check_truth_inside_priors(settings.true_z(model.N_UNCAL)[0].tolist())
 
     def test_true_z_is_historical_draw(self):
         g = torch.Generator().manual_seed(99)
-        expected = torch.randn(1, 2 * model.N_UNKNOWN, generator=g) * 0.3
-        self.assertTrue(torch.equal(settings.true_z(model.N_UNKNOWN), expected))
+        expected = torch.randn(1, 2 * model.N_UNCAL, generator=g) * 0.3
+        self.assertTrue(torch.equal(settings.true_z(model.N_UNCAL), expected))
 
     def test_model_uses_settings(self):
         self.assertEqual(model.config.shape, settings.N_PIX)
         self.assertEqual(model.config.BoxSize, settings.BOX_SIZE)
         self.assertEqual(len(model.config.subsetindex), settings.N_SUBSETS)
-        self.assertEqual(model.KNOWN_ANT, settings.KNOWN_ANT)
+        self.assertEqual(model.N_UNCAL, len(settings.UNCAL_ANT))
         cfg = model.config
         self.assertEqual((cfg.h, cfg.omegam, cfg.omegab, cfg.yp),
                          (settings.HUBBLE_H, settings.OMEGA_M, settings.OMEGA_B, settings.HELIUM_Y))
@@ -215,7 +215,7 @@ class TestUVPath(unittest.TestCase):
         cls.image = model.SkyImageFromBrightness().simulate_batch(2, model.BrightnessFromDensity().simulate_batch(2, df))
         cls.uvimage = model.UVSkyFromImage().simulate_batch(2, cls.image)
         cls.sampled = to_np(model.UV_COUNT)[0] > 0                              # (S, N, N)
-        unit = to_np(func.theta_to_gains(torch.zeros(1, 2 * model.N_UNKNOWN), model.KNOWN_ANT))
+        unit = to_np(func.unit_gains())
         cls.st_unit = model.UVTracksFromGains().simulate_batch(1, unit)
 
     def _x(self, stacked, uvimage):
@@ -237,10 +237,14 @@ class TestUVPath(unittest.TestCase):
     def test_dirty_image_dc_free_and_aligned(self):
         obsx = model.DirtyImageFromUV().simulate_batch(2, self._x(self.st_unit, self.uvimage))
         self.assertLess(np.abs(obsx.mean(axis=(-2, -1))).max(), 1e-4)
-        # unit gains: the dirty image is the sky minus mean, low-pass filtered — highly correlated
+        # unit gains: the dirty image is the sky minus mean, filtered by the UV sampling — its
+        # cross-correlation with the sky peaks at zero shift (pixel-aligned), for any antenna layout
         sky0 = self.image - self.image.mean(axis=(-2, -1), keepdims=True)
-        corr = np.corrcoef(sky0[0].ravel(), obsx[0, 0].ravel())[0, 1]
-        self.assertGreater(corr, 0.9)
+        for s in range(obsx.shape[1]):
+            with self.subTest(subset=s):
+                xc = np.fft.ifft2(np.fft.fft2(obsx[0, s], norm="ortho")
+                                  * np.conj(np.fft.fft2(sky0[0], norm="ortho")), norm="ortho").real
+                self.assertEqual(np.unravel_index(xc.argmax(), xc.shape), (0, 0))
 
     def test_psf_peaks_at_beam_centre(self):
         pt = np.zeros((1, N, N), np.float32)
@@ -292,6 +296,8 @@ class TestThermalNoise(unittest.TestCase):
         signal = to_np(g[:, None] * model.S_REF * g.conj()[None, :])
         N_ = V - signal[None]
         i, j, cnt = to_np(D.i_idx), to_np(D.j_idx), to_np(D.counts)
+        off = np.isin(i, settings.OFF_ANT) | np.isin(j, settings.OFF_ANT)
+        self.assertEqual(cnt[off].max(), 0)                         # off antennas: no integrations
         self.assertLess(np.abs(N_ - N_.conj().transpose(0, 2, 1)).max(), 1e-5)
         self.assertLess(np.abs(N_[:, np.arange(model.NANT), np.arange(model.NANT)]).max(), 1e-6)
         self.assertLess(np.abs(N_[:, i[cnt == 0], j[cnt == 0]]).max(), 1e-6)
@@ -387,39 +393,41 @@ class TestReferencePath(unittest.TestCase):
         expected = to_np(func.visibilities_from_gains(torch.tensor(gains, device=DEV), model.S_REF[None]))[0]
         self.assertLess(np.abs(V - expected).max(), 1e-7)
 
-    def test_gains_recoverable_from_first_row(self):
+    def test_gains_recoverable_from_reference_row(self):
         gains = true_gains_np()
         with _NoiseOverride(0.0):
             V = model.ReferenceVisFromGains().simulate_batch(1, gains)[0]
         g = to_np(func.gains_to_complex(torch.tensor(gains)))[0]
-        row = np.where(self.obs[self.i == 0])[0] + 1           # antennas j with (0, j) observed
-        g_rec = np.conj(V[0, row] / self.S[0, row])
+        r = settings.REF_ANT[0]
+        row = np.where(to_np(model.sky_matrix.observed_matrix())[r])[0]   # antennas j with (r, j) observed
+        self.assertTrue(np.isin(settings.UNCAL_ANT, row).all())          # every uncalibrated gain is seen
+        g_rec = np.conj(V[r, row] / self.S[r, row])                      # g_r = 1
         self.assertLess(np.abs(g_rec - g[row]).max(), 1e-5)
 
 
 class TestEmbeddings(unittest.TestCase):
-    def test_first_row_and_upper_sizes(self):
+    def test_reference_row_and_upper_sizes(self):
         import embedding
         with _NoiseOverride(0.0):
             V = model.ReferenceVisFromGains().simulate_batch(2, np.repeat(true_gains_np(), 2, 0))
-        cnt = to_np(model.sky_matrix.counts)
-        i = to_np(model.sky_matrix.i_idx)
-        n_row = int((cnt[i == 0][:model.N_UNKNOWN] > 0).sum())   # baselines (0, j), j unknown
-        n_all = int((cnt > 0).sum())
-        self.assertEqual(n_row, model.N_UNKNOWN)                    # every unknown gain is seen
+        obs = to_np(model.sky_matrix.observed_matrix())          # on-on baselines only
+        n_row = int(obs[np.ix_(settings.REF_ANT, settings.UNCAL_ANT)].sum())   # (r, j), j uncal
+        n_all = int(np.triu(obs).sum())
+        self.assertEqual(n_row, model.N_UNCAL)                    # every uncalibrated gain is seen
         self.assertEqual(embedding.VRefFirstRowEmbedding()(V).shape, (2, 2 * n_row))
         self.assertEqual(embedding.VRefUpperTriEmbedding()(V).shape, (2, 2 * n_all))
 
-    def test_first_row_ignores_known_antennas(self):
-        # baselines to known antennas are constant (S_ref) and must not reach the Stage-1 network:
-        # their CPU/GPU rounding difference, whitened by a zero training std, broke output/run_01
+    def test_reference_row_ignores_non_uncalibrated_antennas(self):
+        # only baselines to uncalibrated antennas may reach the Stage-1 network: baselines to known
+        # antennas are constant (S_ref), and their CPU/GPU rounding difference, whitened by a zero
+        # training std, broke output/run_01. (+= 1, not *= 1.5: the off columns are 0.)
         import embedding
         with _NoiseOverride(0.0):
             V = model.ReferenceVisFromGains().simulate_batch(2, np.repeat(true_gains_np(), 2, 0))
         emb = embedding.VRefFirstRowEmbedding()
         out = emb(V)
         V2 = V.copy()
-        V2[:, 0, 1 + model.N_UNKNOWN:] *= 1.5
+        V2[:, settings.REF_ANT[:, None], ~np.isin(np.arange(model.NANT), settings.UNCAL_ANT)] += 1.0
         self.assertTrue(torch.equal(emb(V2), out))
 
     def test_pk_embedding_forward(self):
@@ -447,7 +455,7 @@ class TestDataFreshness(unittest.TestCase):
         self.assertLess(np.abs(self.load("S_ref") - to_np(model.S_REF)).max(), 1e-7, self.HINT)
 
     def test_truth_files(self):
-        np.testing.assert_array_equal(self.load("true_z"), to_np(settings.true_z(model.N_UNKNOWN)), self.HINT)
+        np.testing.assert_array_equal(self.load("true_z"), to_np(settings.true_z(model.N_UNCAL)), self.HINT)
         np.testing.assert_allclose(self.load("true_pw"), np.array([settings.TRUE_PW]), err_msg=self.HINT)
 
     def test_v_ref_obs_matches_simulator(self):

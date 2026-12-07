@@ -18,7 +18,8 @@ Conventions (used everywhere in this project)
 Sections
 --------
   1. Configuration          SimulationConfig, nant_from_padded, split_indices
-  2. Gains                  theta_to_gains, baseline_gains, visibilities_from_gains
+  2. Gains                  check_antenna_layout, theta_to_gains, unit_gains,
+                            baseline_gains, visibilities_from_gains
   3. Image <-> UV           image_to_uv, uv_to_image
   4. Sky model              gaussian_2d, power_spectrum_2d, DensityField2D,
                             mean_brightness_temperature, BrightnessTemperature
@@ -139,21 +140,40 @@ def split_indices(n: int, k: int, device=None) -> list[torch.Tensor]:
 # 2. Gains
 # ===========================================================================
 
-def theta_to_gains(theta: torch.Tensor, nknown: int = 0) -> torch.Tensor:
-    """
-    Gain perturbations θ → antenna gains, (B, 2 (n - 1 - nknown)) → (B, 2 n).
+def check_antenna_layout(reference, known, uncal, off) -> int:
+    """Number of antennas n; asserts the four index arrays cover 0 .. n-1 exactly once."""
+    allidx = np.concatenate([np.asarray(a, dtype=np.int64).ravel()
+                             for a in (reference, known, uncal, off)])
+    n = len(allidx)
+    assert np.array_equal(np.sort(allidx), np.arange(n)), \
+        f"reference / known / uncalibrated / off antennas must cover 0 .. {n - 1} exactly once"
+    return n
 
-    Antenna order: [reference g_0 = 1] + [unknown antennas, g = 1 + θ] + [nknown known
-    antennas, g = 1]. θ holds interleaved (Re, Im) perturbations of the unknown antennas.
+
+def theta_to_gains(theta: torch.Tensor, reference=settings.REF_ANT, known=settings.KNOWN_ANT,
+                   uncal=settings.UNCAL_ANT, off=settings.OFF_ANT) -> torch.Tensor:
     """
-    assert theta.ndim == 2 and theta.size(1) % 2 == 0, \
-        f"Expected shape (batch, 2*(n-1-nknown)), got {tuple(theta.shape)}"
-    if nknown:
-        theta = torch.cat([theta, theta.new_zeros(len(theta), 2 * nknown)], dim=1)
-    offset = theta.new_zeros(theta.shape)
-    offset[:, 0::2] = 1.0
-    reference = theta.new_tensor([[1.0, 0.0]]).expand(len(theta), 2)
-    return torch.cat((reference, theta + offset), dim=1)
+    Gain perturbations θ → antenna gains, (B, 2 #uncal) → (B, 2 n).
+
+    reference, known, uncal, off: antenna indices (defaults settings.REF_ANT, KNOWN_ANT,
+    UNCAL_ANT, OFF_ANT), covering 0 .. n-1 exactly once. Each antenna gets a perturbation p
+    and gain g = 1 + p: reference and known p = 0 (g = 1), uncalibrated p = θ (in uncal order;
+    θ holds their interleaved (Re, Im) perturbations), off p = -1 (g = 0).
+    """
+    n = check_antenna_layout(reference, known, uncal, off)
+    assert theta.ndim == 2 and theta.size(1) == 2 * len(uncal), \
+        f"Expected shape (batch, 2*{len(uncal)}), got {tuple(theta.shape)}"
+    idx = lambda a: torch.as_tensor(np.asarray(a, dtype=np.int64), device=theta.device)
+    pert = theta.new_zeros(len(theta), n, 2)
+    pert[:, idx(off), 0] = -1.0
+    pert[:, idx(uncal)] = theta.reshape(len(theta), len(uncal), 2)
+    pert[..., 0] += 1.0
+    return pert.reshape(len(theta), 2 * n)
+
+
+def unit_gains(device=None) -> torch.Tensor:
+    """Gains of a perfectly calibrated instrument, (1, 2 n): g = 1, off antennas g = 0."""
+    return theta_to_gains(torch.zeros(1, 2 * len(settings.UNCAL_ANT), device=device))
 
 
 def gains_to_complex(gains: torch.Tensor) -> torch.Tensor:
@@ -322,7 +342,7 @@ def mean_brightness_temperature(z: float, h: float, omegab: float, omegam: float
                                                           (as comoving_distance).
 
     Planck 2018 at z = 9: 26.60 mK. Furlanetto's approximation 27 (Ω_b h² / 0.023)
-    (0.15 / Ω_m h² (1 + z) / 10)^½ mK is this formula for their reference cosmology (26.96 mK).
+    (0.15 / Ω_m h² (1 + z) / 10)^½ mK is this formula for their reference cosmology (26.93 mK with Y_p = 0.24).
     A10_HI = 2.85e-15 s⁻¹ is the value used there and in 21cmFAST; the magnetic-dipole value
     ≈ 2.876e-15 s⁻¹ would raise T0 by 0.9 %.
     """
@@ -427,10 +447,13 @@ class UnitUVMapGenerator:
     """
     UV maps for unit gains, computed once: (1, n_subsets, shape, shape) complex with zero
     imaginary part = number of integrations per UV pixel (the normalisation of the UV path).
+    Off antennas have g = 0, so their baselines add no integrations.
     """
     def __init__(self, config: SimulationConfig):
-        unittheta = torch.zeros((1, 2 * (config.nant - 1)), device=config.device)
-        self.stacked = UVMapGenerator(config)(theta_to_gains(unittheta))
+        gains = unit_gains(config.device)
+        assert gains.size(1) == 2 * config.nant, \
+            f"antenna layout in settings.py has {gains.size(1) // 2} antennas, padded has {config.nant}"
+        self.stacked = UVMapGenerator(config)(gains)
 
     def __call__(self) -> torch.Tensor:
         return self.stacked
@@ -468,8 +491,12 @@ class SkyMatrixGenerator:
 
     paddedtensor: (K, 3, L) baseline tracks as in SubsetUVMapGenerator (FFT order).
     drop_dc: zero weight on the DC pixel, as in the UV-map path.
+    off: switched-off antennas (default settings.OFF_ANT). Their baselines get n_ij = 0, so no
+         signal, no noise and no integrations, as in the unit-gain UV map: only baselines
+         between antennas that are on count as observed.
     """
-    def __init__(self, paddedtensor: torch.Tensor, shape: int, nant: int, drop_dc: bool = True):
+    def __init__(self, paddedtensor: torch.Tensor, shape: int, nant: int, drop_dc: bool = True,
+                 off=settings.OFF_ANT):
         self.device = paddedtensor.device
         self.nant = nant
         self.shape = shape
@@ -486,6 +513,9 @@ class SkyMatrixGenerator:
         self.flat_idx_conj = ((-self.y) % self.shape * self.shape + (-self.x) % self.shape).long()
         if drop_dc:
             self.t = self.t * (self.flat_idx != 0)
+        off = torch.as_tensor(np.asarray(off, dtype=np.int64), device=self.device)
+        on = ~(torch.isin(self.i_idx, off) | torch.isin(self.j_idx, off))           # (K,)
+        self.t = self.t * on[:, None]
 
         # Integrations per baseline n_ij (K,), 1 / n_ij and the noise scale 1 / sqrt(n_ij)
         self.counts = self.t.sum(dim=-1)
@@ -499,6 +529,11 @@ class SkyMatrixGenerator:
         M[:, self.i_idx, self.j_idx] = vals_ij
         M[:, self.j_idx, self.i_idx] = vals_ji
         return M
+
+    def observed_matrix(self) -> torch.Tensor:
+        """(N, N) bool: True on observed baselines (n_ij > 0), both orders; diagonal False."""
+        obs = (self.counts > 0)[None]
+        return self._to_matrix(obs, obs)[0]
 
     def noise(self, batch_size: int) -> torch.Tensor:
         """
@@ -601,7 +636,7 @@ def drop_roundoff_bins(pk: torch.Tensor, rtol: float = 1e-11, fill: float = floa
     Set k-bins that hold only FFT round-off (no sampled UV mode) to `fill`; NaN bins too.
 
     RELATIVE to the peak along the last (bin) axis, round-off bins measure <= 4e-15 and bins
-    with data >= 1.5e-6 (pk_obs, 1024 prior draws with random gains, current set-up), so
+    with data >= 2e-7 (pk_obs, 1024 prior draws with random gains, default antenna layout), so
     rtol = 1e-11 separates them by > 3 decades either way. Thermal noise
     does not change this: it is zero on unsampled UV pixels.
     pk: (..., n_bins).

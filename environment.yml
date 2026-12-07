@@ -3,8 +3,8 @@
 #   conda activate paperenv
 # torch is the CUDA 13.0 build; on a machine without CUDA 13.0 drop the
 # --extra-index-url line (the CPU / default build works for everything except training speed).
-# output/run_04 was trained in an older env (`newfalcongaincal`: Python 3.12, torch 2.5.1 + CUDA 12.4,
-# falcon-sbi 0.4.1), which cannot run the current config.yml.
+# Earlier runs (falcon 0.4.1) were trained in an older env (`newfalcongaincal`: Python 3.12,
+# torch 2.5.1 + CUDA 12.4, falcon-sbi 0.4.1), which cannot run the current config.yml.
 name: paperenv
 channels:
   - defaults

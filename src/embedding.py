@@ -1,29 +1,37 @@
 """
 Embedding networks for the two-stage inference (config.yml `embedding._target_`).
 
+"Reference row" = the rows r ∈ settings.REF_ANT of V_ref, i.e. the baselines (r, j) with a
+reference antenna (g_r = 1). The class names say "first row": the default reference is antenna 0.
+
   Stage 1  q(z  | V_ref)
-      VRefFirstRowEmbedding   [Re, Im] of the observed first row of V_ref (baselines with g_0),
-                              unknown antennas only
+      VRefFirstRowEmbedding   [Re, Im] of the observed reference row of V_ref,
+                              uncalibrated antennas j only
       VRefUpperTriEmbedding   [Re, Im] of every observed baseline (strict upper triangle)
   Stage 2  q(pw | pk_obs, V_ref)
-      PkVRefEmbedding         MLP(log10 P(k)) + polar features of the V_ref first row
-      PkVRefUpperEmbedding    MLP(log10 P(k)) + polar features of every observed baseline
-      ImageVRefEmbedding      CNN(obsx)       + polar features of the V_ref first row
+      PkVRefEmbedding         MLP(log10 P(k)) + [Re, Im] of the V_ref reference row
+      PkVRefUpperEmbedding    MLP(log10 P(k)) + [Re, Im] of every observed baseline
+      ImageVRefEmbedding      CNN(obsx)       + [Re, Im] of the V_ref reference row
 
-Identifiability (AA*, 128 px, 512 Mpc): with S_ref known, V_ref[0, j] = conj(g_j) S_ref[0, j]
-gives every gain that shares an observed baseline with antenna 0 (230 antennas). With
-KNOWN_ANT = 200 that covers all 106 unknown antennas (1-106). For larger unknown sets this can
-fail (KNOWN_ANT = 100: antennas 201-206 have no such baseline); the upper-triangle variants
-reach every antenna connected to g_0 or a known antenna through observed baselines.
+Observed baselines are those between antennas that are on: baselines with an off antenna
+(settings.OFF_ANT) carry no signal and no noise (functionlistnew.SkyMatrixGenerator).
 
-VRefFirstRowEmbedding drops the baselines to the KNOWN_ANT known antennas (g = 1): they are
-S_ref[0, j] in every simulation, carry no information on z, and their float32 values differ by
-~1e-9 between CPU and GPU. The Gaussian estimator whitens each feature by its training std, so a
+Identifiability (AA*, 128 px, 512 Mpc): with S_ref known, V_ref[r, j] = conj(g_j) S_ref[r, j]
+gives every gain that shares an observed baseline with the reference antenna. With the default
+layout (reference 0, uncalibrated 1-106, off 107-306) all 106 uncalibrated antennas have one. For
+larger uncalibrated sets this can fail (uncalibrated 1-206: antennas 201-206 have no such
+baseline); the upper-triangle variants reach every antenna connected to a reference or known
+antenna through observed baselines between antennas that are on.
+
+VRefFirstRowEmbedding keeps only the baselines to the uncalibrated antennas. Baselines to known
+antennas (g = 1) are S_ref[r, j] in every simulation and carry no information on z. History:
+in output/run_01 (old layout with 200 known antennas) their float32 values differed by ~1e-9
+between CPU and GPU; the Gaussian estimator whitens each feature by its training std, so a
 constant feature turned that rounding into a ~50σ input at an observation made on the other
-device (output/run_01: z posterior uncorrelated with the truth).
+device (z posterior uncorrelated with the truth).
 
-Entries that are always zero (unobserved baselines in V_ref, empty k-bins in pk_obs) are
-removed by MaskedFlatten, using a non-zero test on the first batch seen.
+Entries that are always zero (unobserved and off baselines in V_ref, empty k-bins in pk_obs)
+are removed by MaskedFlatten, using a non-zero test on the first batch seen.
 """
 
 import torch
@@ -65,19 +73,26 @@ class MaskedFlatten(nn.Module):
 
 class VRefRow(nn.Module):
     """
-    Observed off-diagonal first row of V_ref: (B, N, N) complex → (B, M) complex.
+    Observed reference row of V_ref: V[:, r, j] for r in settings.REF_ANT, (B, N, N) complex →
+    (B, M) complex.
 
-    known_ant: drop the last known_ant antennas (the known-gain block of the antenna layout, see
-    settings.KNOWN_ANT), keeping j = 1 .. N-1-known_ant.
+    uncal_only: keep only the uncalibrated antennas j (settings.UNCAL_ANT) instead of every
+    non-reference antenna j.
     """
-    def __init__(self, known_ant=0):
+    def __init__(self, uncal_only=False):
         super().__init__()
-        self.known_ant = known_ant
+        self.uncal_only = uncal_only
         self.flat = MaskedFlatten()
 
     def forward(self, V_ref):
         V = _to_tensor(V_ref, torch.complex64)
-        return self.flat(V[:, 0, 1:V.shape[-1] - self.known_ant])
+        rows = _to_tensor(settings.REF_ANT, torch.long)
+        if self.uncal_only:
+            cols = _to_tensor(settings.UNCAL_ANT, torch.long)
+        else:
+            cols = torch.arange(V.shape[-1], device=V.device)
+            cols = cols[~torch.isin(cols, rows)]
+        return self.flat(V[:, rows][:, :, cols])
 
 
 class VRefUpper(nn.Module):
@@ -96,23 +111,32 @@ class VRefUpper(nn.Module):
         return self.flat(V[:, iu, ju])
 
 
-def polar_features(row):
+def reim_features(row):
     """
-    (B, M) complex → (B, 3M) real, all ~O(1): [log|v| / 10, cos(arg v), sin(arg v)].
+    (B, M) complex → (B, 2M) float32: [Re v, Im v] (all real parts, then all imaginary parts).
+    The same values as VRefFirstRowEmbedding (Stage 1), in float32 to match the encoded observation.
+    """
+    return torch.cat([row.real, row.imag], dim=-1).float()
 
-    The log-magnitude keeps absolute amplitude information (needed to infer A after gain
-    marginalisation); BatchNorm was discarding this and causing a flat A posterior.
-    """
-    angle = torch.angle(row)
-    return torch.cat([
-        torch.log(torch.abs(row) + 1e-10) / 10.0,
-        torch.cos(angle),
-        torch.sin(angle),
-    ], dim=-1).float()
+
+# Kept for reference; Stage 2 uses reim_features (to revisit: the + 1e-10 clamp and the / 10).
+# def polar_features(row):
+#     """
+#     (B, M) complex → (B, 3M) real, all ~O(1): [log|v| / 10, cos(arg v), sin(arg v)].
+#
+#     The log-magnitude keeps absolute amplitude information (needed to infer A after gain
+#     marginalisation); BatchNorm was discarding this and causing a flat A posterior.
+#     """
+#     angle = torch.angle(row)
+#     return torch.cat([
+#         torch.log(torch.abs(row) + 1e-10) / 10.0,
+#         torch.cos(angle),
+#         torch.sin(angle),
+#     ], dim=-1).float()
 
 
 class _ObsVRefEmbedding(nn.Module):
-    """Stage-2 base: encode(observation) concatenated with polar_features(V_ref baselines)."""
+    """Stage-2 base: encode(observation) concatenated with reim_features(V_ref baselines)."""
     def __init__(self):
         super().__init__()
         self.row = VRefRow()
@@ -121,7 +145,7 @@ class _ObsVRefEmbedding(nn.Module):
         raise NotImplementedError
 
     def forward(self, obs, V_ref):
-        return torch.cat([self.encode(obs), polar_features(self.row(V_ref))], dim=-1)
+        return torch.cat([self.encode(obs), reim_features(self.row(V_ref))], dim=-1)
 
 
 # ===========================================================================
@@ -131,12 +155,12 @@ class _ObsVRefEmbedding(nn.Module):
 class VRefFirstRowEmbedding(nn.Module):
     """
     Input:  V_ref (B, N, N) complex
-    Output: (B, 2M) float64 — [Re, Im] of V_ref[:, 0, j] on the M observed baselines to the
-            unknown antennas j = 1 .. N-1-KNOWN_ANT (M = 106 for AA*, KNOWN_ANT = 200).
+    Output: (B, 2M) float64 — [Re, Im] of V_ref[:, r, j] (r in settings.REF_ANT) on the M
+            observed baselines to the uncalibrated antennas j (M = 106 for the default layout).
     """
     def __init__(self):
         super().__init__()
-        self.row = VRefRow(known_ant=settings.KNOWN_ANT)
+        self.row = VRefRow(uncal_only=True)
 
     def forward(self, V_ref):
         row = self.row(V_ref)
@@ -147,7 +171,7 @@ class VRefUpperTriEmbedding(VRefFirstRowEmbedding):
     """
     Input:  V_ref (B, N, N) complex
     Output: (B, 2M) float64 — [Re, Im] of the strict upper triangle of V_ref on the M
-            observed baselines (26725 for AA*).
+            observed baselines (5671 for the default layout: all pairs between antennas 0-106).
     """
     def __init__(self):
         super().__init__()
@@ -162,7 +186,7 @@ class PkVRefEmbedding(_ObsVRefEmbedding):
     """
     Inputs:  pk_obs (B, S, n_bins) real — P(k) of the dirty image obsx per UV subset
              V_ref  (B, N, N)      complex
-    Output:  (B, feat_dim + 3M) real
+    Output:  (B, feat_dim + 2M) real
     """
     def __init__(self, hidden_dim=256, feat_dim=128, roundoff_rtol=1e-11, log_floor=1e-15):
         super().__init__()
@@ -183,13 +207,13 @@ class PkVRefEmbedding(_ObsVRefEmbedding):
         x = func.drop_roundoff_bins(x, self.roundoff_rtol, fill=0.0)
         x = self.flat(x)                            # (B, n_kept)
         # log keeps amplitude relationships; the floor only guards log(0): in ABSOLUTE terms bins
-        # with data measure >= ~2.5e-3 (minimum over 1024 prior draws with random gains),
+        # with data measure >= ~1e-3 (minimum over 1024 prior draws with random gains),
         # far above log_floor = 1e-15, so clamp leaves every data value unchanged
         return self.mlp(torch.log10(x.clamp(min=self.log_floor)))
 
 
 class PkVRefUpperEmbedding(PkVRefEmbedding):
-    """As PkVRefEmbedding, with V_ref polar features from every observed baseline."""
+    """As PkVRefEmbedding, with [Re, Im] of V_ref from every observed baseline."""
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.row = VRefUpper()
@@ -199,13 +223,15 @@ class ImageVRefEmbedding(_ObsVRefEmbedding):
     """
     Inputs:  obsx  (B, S, H, W) real [mK] — dirty images (Hermitian UV maps → real)
              V_ref (B, N, N)    complex
-    Output:  (B, cnn_features + 3M) real
+    Output:  (B, cnn_features + 2M) real
     """
     def __init__(self, backbone: str = "resnet50d"):
         super().__init__()
         import timm
         self.encoder = timm.create_model(backbone, pretrained=True, in_chans=2, num_classes=0)
+        self.T0 = func.mean_brightness_temperature(settings.REDSHIFT, settings.HUBBLE_H, settings.OMEGA_B,
+                                                   settings.OMEGA_M, settings.HELIUM_Y)
 
     def encode(self, obsx):
-        inp = _to_tensor(obsx, torch.float32) / 27.0               # in units of the mean Tb (27 mK)
+        inp = _to_tensor(obsx, torch.float32) / self.T0            # in units of the mean Tb T0 (26.60 mK)
         return self.encoder(inp).flatten(1)

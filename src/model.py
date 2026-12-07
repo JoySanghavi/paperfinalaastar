@@ -38,12 +38,14 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 # ===========================================================================
 # Set-up (all numbers from settings.py)
 # ===========================================================================
-KNOWN_ANT               = settings.KNOWN_ANT
 SCIENCE_FOREGROUND_FLUX = settings.SCIENCE_FOREGROUND_FLUX
 
-padded    = torch.load(settings.PADDED_PATH, map_location=device, weights_only=True)
-NANT      = func.nant_from_padded(padded)          # 46971 baselines → 307 antennas
-N_UNKNOWN = NANT - 1 - KNOWN_ANT                   # antennas with free gains (z has 2 × this)
+padded  = torch.load(settings.PADDED_PATH, map_location=device, weights_only=True)
+NANT    = func.nant_from_padded(padded)            # 46971 baselines → 307 antennas
+N_UNCAL = len(settings.UNCAL_ANT)                  # uncalibrated antennas (z has 2 × this)
+assert func.check_antenna_layout(settings.REF_ANT, settings.KNOWN_ANT, settings.UNCAL_ANT,
+                                 settings.OFF_ANT) == NANT, \
+    f"antenna layout in settings.py does not cover the {NANT} antennas of the padded tracks"
 
 config = func.SimulationConfig(
     shape=settings.N_PIX,
@@ -121,12 +123,12 @@ def _numpy(t):
 # ===========================================================================
 
 class GainsFromZ:
-    """gains: z (B, 2 N_UNKNOWN) perturbations → (B, 2 NANT) interleaved antenna gains."""
+    """gains: z (B, 2 N_UNCAL) perturbations → (B, 2 NANT) interleaved antenna gains."""
     def simulate_batch(self, batch_size, z):
         z = _tensor(z)
-        assert z.size(1) == 2 * N_UNKNOWN, \
-            f"z has {z.size(1)} params, expected 2*(nant-1-KNOWN_ANT) = {2 * N_UNKNOWN}"
-        return _numpy(func.theta_to_gains(z, KNOWN_ANT))
+        assert z.size(1) == 2 * N_UNCAL, \
+            f"z has {z.size(1)} params, expected 2*N_UNCAL = {2 * N_UNCAL}"
+        return _numpy(func.theta_to_gains(z))
 
 
 class UVTracksFromGains:

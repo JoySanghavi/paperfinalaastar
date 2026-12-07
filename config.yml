@@ -11,7 +11,7 @@
 #   pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x ──► obsx ──► pk_obs [observed]
 #          └──► pk_df              └──► noiseimage ──────────────────────┘
 #
-# Simulator classes: src/model.py. Set-up (box size, noise, known antennas, ...):
+# Simulator classes: src/model.py. Set-up (box size, noise, antenna layout, ...):
 # src/settings.py. Observations: data/*.npy, written by `python scripts/gen_mock_data.py`.
 # Run from this directory:  falcon launch  (see README.md)
 # -----------------------------------------------------------------------------
@@ -23,7 +23,7 @@ logging:
   wandb:
     enabled: true
     project: Paperenv
-    group: run_03
+    group: run_06
     dir: ${run_dir}
   local:
     enabled: true
@@ -49,7 +49,7 @@ buffer:
   # (min_samples + validation_samples = 4352 samples, ~4 MB each).
   min_samples:         4096
   max_samples:         32768
-  validation_samples:  256
+  validation_samples:  1024
   simulate_count:      512
   simulate_chunk_size: 128
   simulate_when_full:  true
@@ -64,10 +64,10 @@ graph:
   # ── Root nodes (parameters to infer) ──────────────────────────────────────
 
   z:
-    # Gain perturbations of the UNKNOWN antennas, interleaved (Re, Im): g = 1 + z.
-    # 212 parameters = 2*(nant-1-KNOWN_ANT) = 2*(307-1-200): 1 reference antenna g_0 = 1,
-    # 106 unknown (antennas 1-106), 200 known with g = 1 (KNOWN_ANT in src/settings.py).
-    # The number of priors below must equal 2*(nant-1-KNOWN_ANT).
+    # Gain perturbations of the UNCALIBRATED antennas, interleaved (Re, Im): g = 1 + z.
+    # 212 parameters = 2*106: reference antenna 0 (g = 1), 106 uncalibrated (antennas 1-106),
+    # none known (g = 1), 200 off with g = 0 (antennas 107-306); REF_ANT / KNOWN_ANT /
+    # UNCAL_ANT / OFF_ANT in src/settings.py. The number of priors below must equal 2*len(UNCAL_ANT).
     # Stage 1: infer gains from the reference visibility V_ref.
     evidence: [V_ref]
     simulator:
@@ -319,12 +319,14 @@ graph:
       discard_samples: false
       log_ratio_threshold: -20.0
       embedding:
-        # [Re, Im] of the observed first row V_ref[0, j] for the unknown antennas j = 1-106
-        # only (always-zero entries masked from the first batch): 2*M features, M = 106. The
-        # 124 observed baselines to known antennas are constant (S_ref[0, j]) and are dropped.
-        # All 106 unknown antennas share an observed baseline with antenna 0, so the first
-        # row constrains every gain. (With KNOWN_ANT = 100, antennas 201-206 had none; the
-        # upper-triangle variant embedding.VRefUpperTriEmbedding, 2*26725 features, reaches all.)
+        # [Re, Im] of the observed reference row V_ref[r, j] (r in REF_ANT = [0]) for the
+        # uncalibrated antennas j = 1-106 only (always-zero entries masked from the first batch):
+        # 2*M features, M = 106. Baselines to known antennas would be constant (S_ref[r, j]) and
+        # are dropped; baselines to off antennas (107-306) are 0 (no signal, no noise).
+        # All 106 uncalibrated antennas share an observed baseline with antenna 0, so the
+        # reference row constrains every gain. (With uncalibrated 1-206, antennas 201-206 had
+        # none; the upper-triangle variant embedding.VRefUpperTriEmbedding, 2*5671 features for
+        # the default layout, reaches every antenna connected through on-on baselines.)
         _target_: embedding.VRefFirstRowEmbedding
         _input_:  [V_ref]
     sample_chunk_size: 128
@@ -342,20 +344,23 @@ graph:
     simulator:
       _target_: falcon.priors.Product
       priors:
-        # BoxSize 512 Mpc / 128 px (dx = 4 Mpc): k = 0.0123 .. 0.785 (Nyquist) Mpc^-1.
-        # Truth (src/settings.py): [1.0, -0.5, -2.0, -0.8], pixel rms σ_δ = 0.31 (σ_T = 8.2 mK).
-        # Ranges: the truth is >= 5.3 Fisher sigma from every edge, each prior >= 14 sigma wide;
-        # every draw has σ_δ < 1 (worst corner 0.96; 2 % of draws > 0.5) — δ stays physical;
-        # σ_T 0.6-10.7 mK (5-95 % of draws), the range of a z ~ 9 21-cm slice at 4 Mpc.
+        # BoxSize 512 Mpc / 128 px (dx = 4 Mpc): k = 0.0123 .. 0.785 (Nyquist) Mpc^-1; with the
+        # default antenna layout (antennas 0-106 on) the k-bins with data span 0.013 .. 0.33.
+        # Truth (src/settings.py): [1.0, -0.5, -2.0, -1.0], pixel rms σ_δ = 0.21 (σ_T = 5.7 mK).
+        # log10(k_break) prior [-1.5, -0.5] = 0.03 .. 0.32 Mpc^-1: inside the sampled k-range,
+        # truth in the middle. Every draw has σ_δ < 1 (worst corner 0.95; 1 % of draws > 0.5) —
+        # δ stays physical; σ_T 0.4-9.6 mK (5-95 % of draws), the range of a z ~ 9 21-cm slice.
+        # Prior widths in Fisher sigma: re-check after re-running fisher/fisher_forecast.py.
         - ['uniform', -1.0, 1.3]   # log10(A) — amplitude at the break [Mpc^2]
         - ['uniform', -1.5, 0.5]   # n1 — large-scale slope (k <= k_break)
         - ['uniform', -3.0, -1.7]  # n2 — small-scale slope (k >  k_break)
-        - ['uniform', -1.2, -0.5]  # log10(k_break) — turnover wavenumber [Mpc^-1]
+        - ['uniform', -1.5, -0.5]  # log10(k_break) — turnover wavenumber [Mpc^-1]
     estimator:
       _target_: falcon.estimators.Flow
       # Training loop
       max_epochs: 400
       batch_size: 128
+      prior_epochs: 100
       early_stop_patience: 64
       # Network
       net_type: maf # nsf, zuko_gf, maf, nice, sospf, naf, gf
@@ -366,19 +371,20 @@ graph:
       lr_patience: 16
       # Inference
       gamma: 0.5
-      discard_samples: false
+      discard_samples: true
       log_ratio_threshold: -20
-      sample_reference_posterior: false
+      sample_reference_posterior: true
       use_best_models: true
       embedding:
-        # MLP(log10 pk_obs, empty + no-data k-bins masked) -> feat_dim, plus polar
-        # features [log|v|/10, cos, sin] of the observed V_ref first row:
-        # feat_dim + 3*M, M = 230. Upper-triangle variant: embedding.PkVRefUpperEmbedding
+        # MLP(log10 pk_obs, empty + no-data k-bins masked) -> feat_dim, plus [Re, Im] of the
+        # observed V_ref reference row (baselines from REF_ANT to every other antenna that is
+        # on): feat_dim + 2*M, M = 106 for the default layout.
+        # Upper-triangle variant: embedding.PkVRefUpperEmbedding
         _target_: embedding.PkVRefEmbedding
         hidden_dim: 256
         feat_dim:   128
         roundoff_rtol: 1.0e-11   # pk bins below this x subset peak = FFT round-off → masked
-        log_floor:     1.0e-15   # log10(pk.clamp(min=log_floor)); bins with data >= 2.5e-3
+        log_floor:     1.0e-15   # log10(pk.clamp(min=log_floor)); bins with data >= 1e-3
         _input_:  [pk_obs, V_ref]
     ray:
       num_gpus: 0.9
@@ -386,7 +392,8 @@ graph:
   # ── Deterministic nodes (classes in src/model.py) ─────────────────────────
 
   gains:
-    # Antenna gains (B, 2*307), interleaved (Re, Im): [g_0 = 1, 1 + z, known g = 1].
+    # Antenna gains (B, 2*307), interleaved (Re, Im), by the index arrays of src/settings.py:
+    # reference and known g = 1, uncalibrated g = 1 + z, off g = 0.
     parents: [z]
     simulator:
       _target_: model.GainsFromZ
@@ -438,6 +445,7 @@ graph:
 
   normed_tracked_uv:
     # tracked_uv / integrations per pixel (signal averaged over integrations; 0 unsampled).
+    # Integrations count only baselines between antennas that are on (unit-gain UV map).
     parents: [tracked_uv]
     simulator:
       _target_: model.NormalisedUV
@@ -473,6 +481,7 @@ graph:
   V_ref:
     # Reference visibilities G S_ref G† + noise (B, 307, 307) complex. S_ref (the known
     # calibrator at the beam centre) is fixed and built in model.py from src/settings.py.
+    # Baselines with an off antenna carry no signal and no noise.
     parents: [gains]
     simulator:
       _target_: model.ReferenceVisFromGains
