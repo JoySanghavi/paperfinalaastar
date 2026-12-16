@@ -104,7 +104,7 @@ class TestMockData(unittest.TestCase):
 
     def test_observed_files_match_config(self):
         graph = yaml.safe_load(settings.CONFIG_PATH.read_text())["graph"]
-        shapes = {"pk_cal": (settings.N_SUBSETS, 50), "V_ref": (model.NANT, model.NANT)}
+        shapes = {"pk_cal": (settings.N_SUBSETS, 50), "V_ref": (model.N_ON, model.N_ON)}
         for node, shape in shapes.items():
             with self.subTest(node=node):
                 self.assertEqual(np.load(ROOT / graph[node]["observed"]).shape, shape)

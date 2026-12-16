@@ -285,7 +285,11 @@ uv_cal = np_(func.image_to_uv(torch.tensor(cal, device=dev)[None]))[0]
 S_ref = np_(D(torch.tensor(uv_cal, device=dev)[None]))[0]              # fresh, current convention
 check("model.S_REF = calibrator through the dense path", np.abs(np_(model.S_REF) - S_ref).max(), "0",
       np.abs(np_(model.S_REF) - S_ref).max() == 0)
-V_ref = model.ReferenceVisFromGains(noise_std=0.0).simulate_batch(1, gains)[0]
+V_on = model.ReferenceVisFromGains(noise_std=0.0).simulate_batch(1, gains)[0]   # (N_ON, N_ON)
+# The node stores V_ref on the antennas that are on (settings.ON_ANT); put it back on the full
+# antenna grid so the panels and checks below use antenna indices (off rows / columns are 0).
+V_ref = np.zeros((nant, nant), dtype=V_on.dtype)
+V_ref[np.ix_(settings.ON_ANT, settings.ON_ANT)] = V_on
 
 cnt = np_(D.counts)
 iu, ju = np_(D.i_idx), np_(D.j_idx)

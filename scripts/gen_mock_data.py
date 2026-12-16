@@ -9,7 +9,8 @@ Writes to data/:
   Observed by falcon (config.yml `observed:`)
     pk_cal_obs.npy        (2, n_bins)      P(k) of the calibrated image per subset  [Stage 2]
                                            (x_obs calibrated with the exact true gains)
-    V_ref_obs.npy         (N, N) complex   reference visibilities G S_ref G† + N    [Stage 1]
+    V_ref_obs.npy         (N_ON, N_ON) complex  reference visibilities G S_ref G† + N  [Stage 1],
+                                           on the antennas that are on: rows / columns ON_ANT.npy
   Intermediate products (analysis / notebooks)
     pk_obs.npy            (2, n_bins)        P(k) of the dirty image per UV subset (diagnostic)
     x_cal_obs.npy         (2, H, W) complex  x_obs calibrated with the true gains (gains cancel)
@@ -30,6 +31,7 @@ Writes to data/:
     pk_noise_obs.npy      (2, n_bins)        noise image only (5)
     (pk_obs.npy: noisy uncalibrated dirty image (6);  pk_cal_obs.npy: corrected image)
     S_ref.npy             (N, N) complex     reference sky matrix (identical to model.S_REF)
+    ON_ANT.npy            (N_ON,) int        antenna index of each V_ref_obs row / column (settings.ON_ANT)
     S_obs.npy             (N, N) complex     science sky matrix
     V_dense_obs.npy       (N, N) complex     science visibilities G S G† (noise-free)
   Truth
@@ -160,6 +162,7 @@ outputs = {
     "pk_obs_nf":        pk_obs_nf[0],
     "pk_noise_obs":     pk_noise[0],
     "S_ref":            to_numpy(model.S_REF),
+    "ON_ANT":           np.asarray(settings.ON_ANT),
     "S_obs":            S_obs[0],
     "V_dense_obs":      V_dense[0],
     # truth

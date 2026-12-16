@@ -194,6 +194,18 @@ class TestSkyModel(unittest.TestCase):
             with self.subTest(column=name):
                 self.assertAlmostEqual(sel.mean().item(), 1.0, delta=0.03)
 
+    def test_field_clipped_at_minus_one(self):
+        # Worst prior corner: the Gaussian field goes below -1 there, so pixels are clipped to -1.
+        pw = torch.tensor([[1.3, -1.5, -1.0, -0.5]], dtype=torch.float64).repeat(4, 1)
+        delta = model.density_sim.sample_field(*func.pw_to_params(pw.to(DEV)), seed=0)
+        self.assertGreaterEqual(delta.min().item(), -1.0)
+        self.assertGreater((delta == -1.0).float().mean().item(), 0.05)
+        # Truth realisation: nothing below -1, so the clip changes nothing.
+        pw = torch.tensor([settings.TRUE_PW], dtype=torch.float64)
+        delta = model.density_sim.sample_field(*func.pw_to_params(pw.to(DEV)),
+                                               seed=settings.TRUE_FIELD_SEED)
+        self.assertGreater(delta.min().item(), -1.0)
+
     def test_measured_pk_matches_analytic(self):
         torch.manual_seed(0)
         B = 300
@@ -363,24 +375,27 @@ class TestThermalNoise(unittest.TestCase):
             V = model.ReferenceVisFromGains(noise_std=0.0).simulate_batch(1, true_gains_np())
         self.assertEqual(np.abs(uv).max(), 0.0)
         g = func.gains_to_complex(torch.tensor(true_gains_np()))[0].to(DEV)
-        np.testing.assert_allclose(V[0], to_np(g[:, None] * model.S_REF * g.conj()[None, :]), atol=1e-7)
+        np.testing.assert_allclose(V[0], to_np(g[:, None] * model.S_REF * g.conj()[None, :])[np.ix_(settings.ON_ANT, settings.ON_ANT)], atol=1e-7)
 
     def test_reference_noise_per_baseline(self):
         D = model.sky_matrix
         with _NoiseOverride(1.0):
             V = model.ReferenceVisFromGains().simulate_batch(300, np.repeat(true_gains_np(), 300, 0))
         g = func.gains_to_complex(torch.tensor(true_gains_np()))[0].to(DEV)
-        signal = to_np(g[:, None] * model.S_REF * g.conj()[None, :])
+        signal = to_np(g[:, None] * model.S_REF * g.conj()[None, :])[np.ix_(settings.ON_ANT, settings.ON_ANT)]   # V_ref is on ON_ANT only
         N_ = V - signal[None]
         i, j, cnt = to_np(D.i_idx), to_np(D.j_idx), to_np(D.counts)
         off = np.isin(i, settings.OFF_ANT) | np.isin(j, settings.OFF_ANT)
         self.assertEqual(cnt[off].max(), 0)                         # off antennas: no integrations
         # N_ = V - signal carries the float32 rounding of V (~1e-7 x |signal|): tolerance relative to the signal
         self.assertLess(np.abs(N_ - N_.conj().transpose(0, 2, 1)).max(), 1e-5 * max(1.0, np.abs(signal).max()))
-        self.assertLess(np.abs(N_[:, np.arange(model.NANT), np.arange(model.NANT)]).max(), 1e-6)
-        self.assertLess(np.abs(N_[:, i[cnt == 0], j[cnt == 0]]).max(), 1e-6)
-        obs = cnt > 0
-        self.assertAlmostEqual(((np.abs(N_[:, i[obs], j[obs]]) ** 2).mean(0) * cnt[obs]).mean(), 1.0, delta=0.03)
+        self.assertLess(np.abs(N_[:, np.arange(model.N_ON), np.arange(model.N_ON)]).max(), 1e-6)
+        # baselines between antennas that are on, as positions in V_ref (rows / columns ON_ANT)
+        pi, pj, c = func.on_positions(i[~off]), func.on_positions(j[~off]), cnt[~off]
+        if (c == 0).any():                                          # unobserved on-on baselines (none for AA*)
+            self.assertLess(np.abs(N_[:, pi[c == 0], pj[c == 0]]).max(), 1e-6)
+        obs = c > 0
+        self.assertAlmostEqual(((np.abs(N_[:, pi[obs], pj[obs]]) ** 2).mean(0) * c[obs]).mean(), 1.0, delta=0.03)
 
 
 class TestUnits(unittest.TestCase):
@@ -469,7 +484,11 @@ class TestReferencePath(unittest.TestCase):
         with _NoiseOverride(0.0):
             V = model.ReferenceVisFromGains().simulate_batch(1, gains)[0]
         expected = to_np(func.visibilities_from_gains(torch.tensor(gains, device=DEV), model.S_REF[None]))[0]
-        self.assertLess(np.abs(V - expected).max(), 1e-7)
+        self.assertEqual(V.shape, (model.N_ON, model.N_ON))
+        self.assertLess(np.abs(V - expected[np.ix_(settings.ON_ANT, settings.ON_ANT)]).max(), 1e-7)       # = full matrix on the on block
+        off = np.isin(np.arange(model.NANT), settings.ON_ANT, invert=True)
+        self.assertEqual(np.abs(expected[off]).max(), 0.0)                  # dropped rows: always 0
+        self.assertEqual(np.abs(expected[:, off]).max(), 0.0)
 
     def test_gains_recoverable_from_reference_row(self):
         gains = true_gains_np()
@@ -479,8 +498,42 @@ class TestReferencePath(unittest.TestCase):
         r = settings.REF_ANT[0]
         row = np.where(to_np(model.sky_matrix.observed_matrix())[r])[0]   # antennas j with (r, j) observed
         self.assertTrue(np.isin(settings.UNCAL_ANT, row).all())          # every uncalibrated gain is seen
-        g_rec = np.conj(V[r, row] / self.S[r, row])                      # g_r = 1
+        g_rec = np.conj(V[func.on_positions(r), func.on_positions(row)] / self.S[r, row])   # g_r = 1
         self.assertLess(np.abs(g_rec - g[row]).max(), 1e-5)
+
+
+class TestOnAntennaLayout(unittest.TestCase):
+    """V_ref is stored on settings.ON_ANT (sorted): the ordering must hold for any layout."""
+
+    def test_default_layout(self):
+        on = np.sort(np.concatenate([settings.REF_ANT, settings.KNOWN_ANT, settings.UNCAL_ANT]))
+        np.testing.assert_array_equal(settings.ON_ANT, on)
+        self.assertEqual(model.N_ON, len(on))
+        np.testing.assert_array_equal(func.on_positions(settings.ON_ANT), np.arange(model.N_ON))
+        with self.assertRaises(AssertionError):
+            func.on_positions(settings.OFF_ANT[:1])
+
+    def test_scrambled_layout_keeps_order_and_rows(self):
+        rng = np.random.default_rng(0)
+        n = 40
+        perm = rng.permutation(n)                     # reference / known / uncal / off interleaved
+        ref, known, uncal, off = perm[:2], perm[2:7], perm[7:25], perm[25:]
+        self.assertEqual(func.check_antenna_layout(ref, known, uncal, off), n)
+        on = np.sort(np.concatenate([ref, known, uncal]))
+        # full Hermitian matrix with V[i, j] = 0 when i or j is off, entries tagged by (i, j)
+        i, j = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+        V = (i + 1) + 1j * (j + 1) * np.where(i < j, 1, -1)
+        V = np.where(i < j, V, np.conj(V.T)); np.fill_diagonal(V, 0)
+        V[off] = 0; V[:, off] = 0
+        V_on = V[np.ix_(on, on)]
+        a, b = np.triu_indices(len(on), 1)
+        self.assertTrue(np.all(on[a] < on[b]))                               # a < b  <=>  i < j
+        np.testing.assert_array_equal(V_on, V_on.conj().T)                   # still Hermitian
+        for idx in (ref, known, uncal):                                      # rows hold their baselines
+            p = func.on_positions(idx, on)
+            np.testing.assert_array_equal(on[p], idx)
+            np.testing.assert_array_equal(V_on[p], V[np.ix_(idx, on)])
+        self.assertEqual(np.abs(V[off]).sum(), 0)                            # nothing dropped but zeros
 
 
 class TestEmbeddings(unittest.TestCase):
@@ -505,7 +558,8 @@ class TestEmbeddings(unittest.TestCase):
         emb = embedding.VRefFirstRowEmbedding()
         out = emb(V)
         V2 = V.copy()
-        V2[:, settings.REF_ANT[:, None], ~np.isin(np.arange(model.NANT), settings.UNCAL_ANT)] += 1.0
+        # V_ref rows / columns are settings.ON_ANT: perturb the reference row off the uncalibrated columns
+        V2[:, func.on_positions(settings.REF_ANT)[:, None], ~np.isin(settings.ON_ANT, settings.UNCAL_ANT)] += 1.0
         self.assertTrue(torch.equal(emb(V2), out))
 
     def test_pk_embedding_forward(self):
@@ -527,6 +581,21 @@ class TestEmbeddings(unittest.TestCase):
         self.assertEqual(tuple(out.shape), (4, 8))
         self.assertTrue(torch.isfinite(out).all())
         self.assertFalse(hasattr(net, "row"))
+
+    def test_pk_embedding_linear_out_mlp(self):
+        # mlp="linear_out": two hidden layers, no LayerNorm, linear output (summaries can be < -0.17)
+        import embedding
+        pk = np.abs(np.random.default_rng(0).normal(size=(64, settings.N_SUBSETS, 50))).astype(np.float32) + 1e-3
+        net = embedding.PkEmbedding(hidden_dim=16, feat_dim=8, mlp="linear_out").to(embedding.device)
+        pk[:, ~np.isfinite(net.mu.cpu().numpy().reshape(settings.N_SUBSETS, -1))] = 0.0
+        out = net(pk)
+        self.assertEqual(tuple(out.shape), (64, 8))
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertFalse(any(isinstance(m, torch.nn.LayerNorm) for m in net.mlp))
+        self.assertIsInstance(net.mlp[-1], torch.nn.Linear)
+        self.assertLess(out.min().item(), -0.17)                 # below GELU's minimum: no final activation
+        with self.assertRaises(AssertionError):
+            embedding.PkEmbedding(hidden_dim=16, feat_dim=8, mlp="other")
 
     def test_polar_embedding(self):
         # Stage-1 polar features per uncalibrated antenna: [|v| (M), cos arg v (M), sin arg v (M)]
@@ -624,7 +693,8 @@ class TestDataFreshness(unittest.TestCase):
     def test_observed_shapes_match_simulator(self):
         self.assertEqual(self.load("pk_obs").shape, (settings.N_SUBSETS, 50), self.HINT)
         self.assertEqual(self.load("pk_cal_obs").shape, (settings.N_SUBSETS, 50), self.HINT)
-        self.assertEqual(self.load("V_ref_obs").shape, (model.NANT, model.NANT), self.HINT)
+        self.assertEqual(self.load("V_ref_obs").shape, (model.N_ON, model.N_ON), self.HINT)
+        np.testing.assert_array_equal(self.load("ON_ANT"), settings.ON_ANT, err_msg=self.HINT)
         self.assertEqual(self.load("obsx_obs").dtype, np.float32, self.HINT)
 
 

@@ -20,7 +20,7 @@ independent check of the power-spectrum errors.
 | Cosmology | Planck 2018: h = 0.674, Ω_m = 0.315, Ω_b = 0.0492, Y_p = 0.2454 (`src/settings.py`); D_c(9) = 9401 Mpc |
 | Parameters | `pw` = [log10 A, n1, n2, log10 k_break] (power spectrum); `z` = 212 numbers, one (r, θ) pair per uncalibrated station with r ~ normal(0, 0.15) and θ ~ normal(0, 0.5) [rad] (1.0 in run_11; falcon priors; run_08 used θ ~ uniform(−π, π), whose wrap-around at ±π the Gaussian estimator never learned), mapped to its gain g = (1 + r) e^{iθ} (`func.z_to_gains`; z = 0 is unit gain), for 106 uncalibrated stations (station 0 is the reference, g = 1; no known stations, g = 1; stations 107–306 are off, g = 0; layout in `src/settings.py`) |
 | Calibrator | a point-like source (0.3 px Gaussian, 2.7 × 10⁵ mK ≈ 0.03 Jy; 2.7 mK in run_01–run_11) at the beam centre with a known model |
-| Observations | `V_ref` (calibrator visibilities, 307 × 307) and `pk_cal` (P(k) of the calibrated science image, 2 UV subsets × 50 k-bins; the observation is calibrated with the exact true gains) |
+| Observations | `V_ref` (calibrator visibilities on the 107 stations that are on, 107 × 107: `settings.ON_ANT`) and `pk_cal` (P(k) of the calibrated science image, 2 UV subsets × 50 k-bins; the observation is calibrated with the exact true gains) |
 | Noise | thermal noise is implemented but **off** (`NOISE_STD = 0`); see [Thermal noise](#thermal-noise) |
 | falcon | `config.yml` is written for **falcon-sbi 0.5.x** (checked with 0.5.1); it no longer runs on 0.4.1. See [falcon version](#falcon-version) |
 | Status | Training runs go to `output/<run>/`, named by you (the notebooks and tests take the folder name, see [Typical workflows](#typical-workflows)). The [results below](#results-of-an-earlier-run) are from an earlier run at the previous truth and priors (falcon 0.4.1); a run of the current set-up (antenna layout, k_break = 0.10 Mpc⁻¹) gives the current numbers |
@@ -98,7 +98,7 @@ run — either a copy of a run folder from the original machine or a new `falcon
 z ──► gains ─────────────────────────────────────────────────► V_ref            [observed]
             └──► stacked_uv ──┐                                  (G S_ref G† + N)
                               ├──► tracked_uv ──► normed_tracked_uv ──┐
-pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x ──► obsx ──► pk_obs
+pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x
        └──► pk_df              └──► noiseimage ──────────────────────┘    │
                                                          (x, gains) ──────► x_cal ──► obsx_cal ──► pk_cal [observed]
 ```
@@ -111,12 +111,13 @@ pw ──► df ──► bt ──► image ──► uvimage ──┘        
 | uvimage | `UVSkyFromImage` | Fourier transform of the sky, phase centre at the beam centre |
 | tracked_uv / normed_tracked_uv | `TrackedUVFromSky` / `NormalisedUV` | the sampled sky, divided by the integrations per pixel |
 | noiseimage | `ThermalNoiseUV` | thermal noise, NOISE_STD / √n per pixel, Hermitian |
-| x / obsx | `VisibilitiesWithNoise` / `DirtyImageFromUV` | observed UV maps; their real dirty images [mK] |
-| pk_obs | `PkFromDirtyImage` | P(k) of each subset's dirty image (diagnostic; Stage-2 data in run_01–run_08) |
+| x | `VisibilitiesWithNoise` | observed UV maps |
 | x_cal / obsx_cal | `CalibratedUV` / `DirtyImageFromUV` | x divided by the normalised UV map of the **batch-mean gains** ĝ (`func.calibrate_uv`, unsampled pixels 0), and its "corrected" image. Each sample keeps a residual g / ĝ; calibrating with its own gains would cancel them exactly |
 | pk_cal | `PkFromDirtyImage` | P(k) of each subset's corrected image — **Stage-2 data** |
-| V_ref | `ReferenceVisFromGains` | g_i S_ref[i,j] g_j* + noise — **Stage-1 data** |
+| V_ref | `ReferenceVisFromGains` | g_i S_ref[i,j] g_j* + noise — **Stage-1 data**. Stored only on the stations that are on (`settings.ON_ANT`, sorted by station index; 107 × 107): V_ref[a, b] is baseline (ON_ANT[a], ON_ANT[b]), so the i < j order and Hermitian structure are kept; baselines with an off station are always 0 and dropped. `func.on_positions` maps a station index to its row; `data/ON_ANT.npy` holds the mapping |
 | pk_df | `PkFromDensity` | P(k) of δ (diagnostic only) |
+
+`obsx` / `pk_obs` (the uncalibrated dirty image and its P(k); Stage-2 data in run_01–run_08) are commented out in config.yml: falcon stores every node's output for every sample, so unused nodes only cost buffer memory. `scripts/gen_mock_data.py` still writes `data/obsx_obs.npy` and `data/pk_obs.npy`.
 
 The instrument appears in two equivalent forms:
 
@@ -144,7 +145,7 @@ default layout (stations 107–306 off) 5 671 baselines are observed — all pai
 | Stage | Posterior | Data | Estimator | Embedding |
 |---|---|---|---|---|
 | 1 — calibration | q(z \| V_ref) | calibrator visibilities | full-covariance Gaussian (`GaussianFullCov`) | `VRefAmpPhaseEmbedding`: [\|v\|, arg v] of the 106 observed reference-row baselines v to the uncalibrated stations (V_ref only, no S_ref), affine in z, normalised with frozen constants (`data/vref_norm.npz`); MLP hidden_dim 1024 (run_09: `VRefPolarEmbedding` [\|v\|, cos arg v, sin arg v] with hidden_dim 256 left θ near the prior) |
-| 2 — science | q(pw \| pk_cal) | P(k) of the calibrated image | normalising flow (MAF) | `PkEmbedding`: MLP(log10 pk_cal normalised per bin with frozen constants, `data/pk_cal_norm.npz`), no V_ref (run_01–run_08: `PkVRefEmbedding` on pk_obs + V_ref) |
+| 2 — science | q(pw \| pk_cal) | P(k) of the calibrated image | normalising flow (MAF) | `PkEmbedding`: MLP(log10 pk_cal normalised per bin with frozen constants, `data/pk_cal_norm.npz`), no V_ref; `mlp: linear_out` (Linear–GELU–Linear–GELU–Linear, no LayerNorm, linear output; runs 01–16: `layernorm`, Linear–GELU–LayerNorm–Linear–GELU) (run_01–run_08: `PkVRefEmbedding` on pk_obs + V_ref) |
 
 Both are trained together on simulations drawn from the priors in `config.yml` (pw uniform,
 ranges in the comments there; z: r ~ normal(0, 0.15), θ ~ normal(0, 0.5)) and then sampled at the mock observation of `data/`.
@@ -182,8 +183,10 @@ If the gains are recoverable (noise off), the SBI posterior widths should match 
 `fisher/fisher_forecast.py` for the σ of the current set-up.
 
 The pw priors (`config.yml`) are sized from the forecast and from the field's pixel rms
-σ_δ(pw) = (Σ_k P(k) / (dx dy N²))^½: every prior draw has σ_δ < 1 (worst corner 0.95, 1 % of draws
-above 0.5), so δ stays physical (δ ≥ −1 for almost every pixel); σ_T spans 0.4–9.6 mK (5–95 %).
+σ_δ(pw) = (Σ_k P(k) / (dx dy N²))^½: 95 % of prior draws have σ_δ < 0.4, but the corner
+(log A, n1, n2, log k_b) = (1.3, −1.5, −1.0, −0.5) reaches σ_δ = 1.06, with 17 % of its pixels below
+δ = −1 (14 % of draws have at least one such pixel). `DensityField2D.sample_field` therefore clips δ
+at −1 (T_b ≥ 0, a clipped pixel is empty); the true realisation has min δ = −0.75 and is unclipped.
 The log10 k_break prior [−1.5, −0.5] (0.03–0.32 Mpc⁻¹) lies inside the sampled k-range, truth in
 the middle. How many Fisher σ the priors span is to be re-checked with the new forecast (the
 earlier set-up had the truth ≥ 5.3 σ from every edge).

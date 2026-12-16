@@ -23,7 +23,9 @@ such as log A and the gain amplitudes are kept; nothing is per sample or updated
       ImageVRefEmbedding      CNN(obsx)       + [Re, Im] of the V_ref reference row
 
 Observed baselines are those between antennas that are on: baselines with an off antenna
-(settings.OFF_ANT) carry no signal and no noise (functionlistnew.SkyMatrixGenerator).
+(settings.OFF_ANT) carry no signal and no noise (functionlistnew.SkyMatrixGenerator). V_ref is
+stored on the on antennas only, (B, N_ON, N_ON) with rows / columns settings.ON_ANT (sorted by
+antenna index); antenna indices are mapped to positions with functionlistnew.on_positions.
 
 Identifiability (AA*, 128 px, 512 Mpc): with S_ref known, V_ref[r, j] = conj(g_j) S_ref[r, j]
 gives every gain that shares an observed baseline with the reference antenna. With the default
@@ -98,8 +100,9 @@ class MaskedFlatten(nn.Module):
 
 class VRefRow(nn.Module):
     """
-    Observed reference row of V_ref: V[:, r, j] for r in settings.REF_ANT, (B, N, N) complex →
-    (B, M) complex.
+    Observed reference row of V_ref: V[:, r, j] for r in settings.REF_ANT, (B, N_ON, N_ON) complex
+    (rows / columns settings.ON_ANT) → (B, M) complex. Antenna indices → positions via
+    func.on_positions, so any layout works.
 
     uncal_only: keep only the uncalibrated antennas j (settings.UNCAL_ANT) instead of every
     non-reference antenna j.
@@ -111,9 +114,9 @@ class VRefRow(nn.Module):
 
     def forward(self, V_ref):
         V = _to_tensor(V_ref, torch.complex64)
-        rows = _to_tensor(settings.REF_ANT, torch.long)
+        rows = _to_tensor(func.on_positions(settings.REF_ANT), torch.long)
         if self.uncal_only:
-            cols = _to_tensor(settings.UNCAL_ANT, torch.long)
+            cols = _to_tensor(func.on_positions(settings.UNCAL_ANT), torch.long)
         else:
             cols = torch.arange(V.shape[-1], device=V.device)
             cols = cols[~torch.isin(cols, rows)]
@@ -122,7 +125,7 @@ class VRefRow(nn.Module):
 
 class VRefUpper(nn.Module):
     """
-    Observed strict upper triangle of V_ref: (B, N, N) complex → (B, M) complex.
+    Observed strict upper triangle of V_ref: (B, N_ON, N_ON) complex → (B, M) complex.
 
     V_ref is Hermitian, so i < j holds every baseline once; the diagonal is excluded.
     """
@@ -179,7 +182,7 @@ class _ObsVRefEmbedding(nn.Module):
 
 class VRefFirstRowEmbedding(nn.Module):
     """
-    Input:  V_ref (B, N, N) complex
+    Input:  V_ref (B, N_ON, N_ON) complex
     Output: (B, 2M) float64 — [Re, Im] of V_ref[:, r, j] (r in settings.REF_ANT) on the M
             observed baselines to the uncalibrated antennas j (M = 106 for the default layout).
     """
@@ -194,7 +197,7 @@ class VRefFirstRowEmbedding(nn.Module):
 
 class VRefUpperTriEmbedding(VRefFirstRowEmbedding):
     """
-    Input:  V_ref (B, N, N) complex
+    Input:  V_ref (B, N_ON, N_ON) complex
     Output: (B, 2M) float64 — [Re, Im] of the strict upper triangle of V_ref on the M
             observed baselines (5671 for the default layout: all pairs between antennas 0-106).
     """
@@ -211,7 +214,7 @@ class VRefPolarEmbedding(nn.Module):
     and arg v_j = -θ_j (+ the calibrator phase). The network learns both maps; S_ref is not used.
     No rescaling: falcon's Gaussian estimator whitens every input feature by its running mean/std.
 
-    Input:  V_ref (B, N, N) complex
+    Input:  V_ref (B, N_ON, N_ON) complex
     Output: (B, 3M) float64 — [|v_j| (M), cos arg v_j (M), sin arg v_j (M)] over the M uncalibrated
             antennas j (M = 106 for the default layout).
     """
@@ -246,7 +249,7 @@ class VRefAmpPhaseEmbedding(nn.Module):
     they are ~N(0, 1) under the prior. S_ref is not used. One affine map for every sample: the
     absolute gain amplitude and phase are kept. falcon's running whitening still acts on top.
 
-    Input:  V_ref (B, N, N) complex
+    Input:  V_ref (B, N_ON, N_ON) complex
     Output: (B, 2M) float64 — normalised [|v_j| (M), arg v_j (M)] over the M uncalibrated antennas j
             (M = 106 for the default layout).
     """
@@ -277,13 +280,27 @@ class VRefAmpPhaseEmbedding(nn.Module):
 class PkVRefEmbedding(_ObsVRefEmbedding):
     """
     Inputs:  pk_obs (B, S, n_bins) real — P(k) of the dirty image obsx per UV subset
-             V_ref  (B, N, N)      complex
+             V_ref  (B, N_ON, N_ON) complex
     Output:  (B, feat_dim + 2M) real
     """
     NORM_FILE = None    # stage-1-era pk_obs input: no frozen normalisation (PkEmbedding sets one)
 
-    def __init__(self, hidden_dim=256, feat_dim=128, roundoff_rtol=1e-11, log_floor=1e-15):
+    MLPS = ("layernorm", "linear_out")
+
+    def __init__(self, hidden_dim=256, feat_dim=128, roundoff_rtol=1e-11, log_floor=1e-15,
+                 mlp="layernorm"):
+        """
+        mlp: the network after the normalised log10 P(k).
+          "layernorm"  (default; runs 01-16) Linear → GELU → LayerNorm → Linear → GELU.
+          "linear_out" Linear → GELU → Linear → GELU → Linear: two hidden layers, no LayerNorm,
+                       linear output. The LayerNorm removes each sample's overall level / scale of
+                       the hidden vector, which works against log10 A (an overall shift of
+                       log10 P(k)); the final GELU folds negative summaries into [-0.17, 0]. The
+                       input is already normalised with frozen mu / sd.
+        The default keeps the old network so saved runs still load their embedding.pth.
+        """
         super().__init__()
+        assert mlp in self.MLPS, f"mlp={mlp!r}, expected one of {self.MLPS}"
         self.roundoff_rtol = roundoff_rtol
         self.log_floor = log_floor
         self.flat = MaskedFlatten()                 # drops empty and no-data k-bins (zeroed below)
@@ -296,13 +313,22 @@ class PkVRefEmbedding(_ObsVRefEmbedding):
         else:
             self.mu = self.sd = None
         self._norm_checked = False
-        self.mlp = nn.Sequential(
-            nn.LazyLinear(hidden_dim),
-            nn.GELU(),
-            nn.LayerNorm(hidden_dim),
-            nn.Linear(hidden_dim, feat_dim),
-            nn.GELU(),
-        )
+        if mlp == "layernorm":
+            self.mlp = nn.Sequential(
+                nn.LazyLinear(hidden_dim),
+                nn.GELU(),
+                nn.LayerNorm(hidden_dim),
+                nn.Linear(hidden_dim, feat_dim),
+                nn.GELU(),
+            )
+        else:
+            self.mlp = nn.Sequential(
+                nn.LazyLinear(hidden_dim),
+                nn.GELU(),
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.GELU(),
+                nn.Linear(hidden_dim, feat_dim),       # linear output: unconstrained summary
+            )
 
     def encode(self, pk_obs):
         x = torch.nan_to_num(_to_tensor(pk_obs, torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
@@ -353,7 +379,7 @@ class PkVRefUpperEmbedding(PkVRefEmbedding):
 class ImageVRefEmbedding(_ObsVRefEmbedding):
     """
     Inputs:  obsx  (B, S, H, W) real [mK] — dirty images (Hermitian UV maps → real)
-             V_ref (B, N, N)    complex
+             V_ref (B, N_ON, N_ON) complex
     Output:  (B, cnn_features + 2M) real
     """
     def __init__(self, backbone: str = "resnet50d"):

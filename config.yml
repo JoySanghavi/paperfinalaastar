@@ -8,7 +8,7 @@
 #   z ──► gains ──────────────────────────────────────────────► V_ref   [observed]
 #           │   └──► stacked_uv ──┐
 #           │                     ├──► tracked_uv ──► normed_tracked_uv ──┐
-#   pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x ──► obsx ──► pk_obs
+#   pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x
 #          └──► pk_df              └──► noiseimage ──────────────────────┘    │
 #           └──────────────────────────────────────────────────────────────► x_cal ──► obsx_cal ──► pk_cal [observed]
 #
@@ -24,7 +24,7 @@ logging:
   wandb:
     enabled: true
     project: Paperenv
-    group: run_14
+    group: run_19
     dir: ${run_dir}
   local:
     enabled: true
@@ -369,22 +369,24 @@ graph:
         # default antenna layout (antennas 0-106 on) the k-bins with data span 0.013 .. 0.33.
         # Truth (src/settings.py): [1.0, -0.5, -2.0, -1.0], pixel rms σ_δ = 0.21 (σ_T = 5.7 mK).
         # log10(k_break) prior [-1.5, -0.5] = 0.03 .. 0.32 Mpc^-1: inside the sampled k-range,
-        # truth in the middle. Every draw has σ_δ < 1 (worst corner 0.95; 1 % of draws > 0.5) —
-        # δ stays physical; σ_T 0.4-9.6 mK (5-95 % of draws), the range of a z ~ 9 21-cm slice.
+        # truth in the middle. 95 % of draws have σ_δ < 0.4; the corner (1.3, -1.5, -1.0, -0.5) reaches
+        # σ_δ = 1.06 (17 % of pixels below -1, 14 % of draws with any): δ is clipped at -1 (T_b >= 0)
+        # in functionlistnew.DensityField2D.sample_field. The true realisation is not clipped.
         # Prior widths in Fisher sigma: re-check after re-running fisher/fisher_forecast.py.
-        - ['uniform', -1.0, 1.3]   # log10(A) — amplitude at the break [Mpc^2]
-        - ['uniform', -1.5, 0.5]   # n1 — large-scale slope (k <= k_break)
-        - ['uniform', -3.0, -1.7]  # n2 — small-scale slope (k >  k_break)
+        - ['uniform', -1.0,  1.3]   # log10(A) — amplitude at the break [Mpc^2]
+        - ['uniform', -1.5,  0.5]   # n1 — large-scale slope (k <= k_break)
+        - ['uniform', -3.0, -1.0]  # n2 — small-scale slope (k >  k_break)
         - ['uniform', -1.5, -0.5]  # log10(k_break) — turnover wavenumber [Mpc^-1]
     estimator:
       _target_: falcon.estimators.Flow
       # Training loop
-      max_epochs: 400
+      max_epochs: 600
       batch_size: 128
-      prior_epochs: 100
-      # = max_epochs: early stopping never fires. pk_cal keeps changing while stage 1 learns the gains
-      # (run_08 stopped at epoch 71 with patience 64).
-      early_stop_patience: 400
+      prior_epochs: 200
+      # Keep = max_epochs: early stopping never fires. pk_cal keeps changing while stage 1 learns the
+      # gains (run_08 stopped at epoch 71 with patience 64; run_18 at 424/600 with patience 400, best
+      # val epoch 23, so the saved best weights were the epoch-23 network).
+      early_stop_patience: 600
       # Network
       net_type: maf # nsf, zuko_gf, maf, nice, sospf, naf, gf
       theta_norm: true
@@ -394,7 +396,7 @@ graph:
       lr_patience: 20
       # Inference
       gamma: 0.5
-      num_proposals: 2048
+      # num_proposals: 2048
       # false (run_13; true up to run_12): no samples dropped by log ratio, so the training set is not
       # thinned towards the current posterior estimate (run_12: pw posterior biased along log A–k_break)
       discard_samples: false
@@ -408,11 +410,17 @@ graph:
         # the MLP: the same affine map for every sample, so log A stays an absolute shift.
         # (Dirty image + V_ref, run_01-run_08: embedding.PkVRefEmbedding, _input_ [pk_obs, V_ref].)
         _target_: embedding.PkEmbedding
+        # 256 (runs 13/14, no train/val gap); 512 + linear_out (run_18) overfitted: train -1.7, val 15.8
         hidden_dim: 256
         feat_dim:   128
+        # Linear-GELU-Linear-GELU-Linear (no LayerNorm, linear output); "layernorm" = runs 01-16
+        mlp: linear_out
         roundoff_rtol: 1.0e-11   # pk bins below this x subset peak = FFT round-off → masked
         log_floor:     1.0e-15   # log10(pk.clamp(min=log_floor)); bins with data >= 1e-3
         _input_:  [pk_cal]
+    # Posterior sampling pushes chunk x num_proposals rows through the flow: unchunked, 2500 x 8192
+    # = 20.5 M rows ran out of GPU memory (run_18, 76 GiB). 128 x 8192 = 1 M rows, ~4 GB.
+    sample_chunk_size: 128
     ray:
       num_gpus: 0.9
 
@@ -430,6 +438,11 @@ graph:
     parents: [gains]
     simulator:
       _target_: model.UVTracksFromGains
+    # GPU share for the heavy simulator nodes (this and 8 more: 9 x 0.02 = 0.18; with z and pw
+    # 0.9 each, 1.98 of 2 GPUs). Without num_gpus Ray hides the GPU and the node runs on the CPU.
+    # Fractions are Ray bookkeeping only: the actors share the GPU memory (~0.5 GB context each).
+    ray:
+      num_gpus: 0.02
     # Chunk the simulation: UVMapGenerator builds (B, 23486 baselines, 52 steps) complex
     # per subset (+ conjugate copy) — ~1.25 GB at B=128, ~43 GB for the 4352 initial samples.
     sample_chunk_size: 128
@@ -439,6 +452,8 @@ graph:
     parents: [pw]
     simulator:
       _target_: model.DensityFromPw
+    ray:
+      num_gpus: 0.02
 
   bt:
     # 21-cm brightness temperature (B, 128, 128) [mK].
@@ -463,12 +478,16 @@ graph:
     parents: [image]
     simulator:
       _target_: model.UVSkyFromImage
+    ray:
+      num_gpus: 0.02
 
   tracked_uv:
     # Gain-weighted sampled sky (B, 2, 128, 128) = stacked_uv × uvimage.
     parents: [uvimage, stacked_uv]
     simulator:
       _target_: model.TrackedUVFromSky
+    ray:
+      num_gpus: 0.02
 
   normed_tracked_uv:
     # tracked_uv / integrations per pixel (signal averaged over integrations; 0 unsampled).
@@ -483,6 +502,8 @@ graph:
     parents: [uvimage]
     simulator:
       _target_: model.ThermalNoiseUV
+    ray:
+      num_gpus: 0.02
 
   x:
     # Observed normalised UV maps (B, 2, 128, 128) = normed_tracked_uv + noiseimage.
@@ -491,20 +512,24 @@ graph:
       _target_: model.VisibilitiesWithNoise
     # observed: "data/x_obs.npy"
 
-  obsx:
-    # Dirty images (B, 2, 128, 128) real [mK], pixel-aligned with `image`.
-    parents: [x]
-    simulator:
-      _target_: model.DirtyImageFromUV
-    # observed: "data/obsx_obs.npy"
+  # ── Uncalibrated dirty image + P(k) (disabled) ───────────────────────────
+  # Not used by any estimator (stage 2 uses pk_cal), but falcon stores every node's output for
+  # every sample, so they only cost buffer memory. scripts/gen_mock_data.py still writes
+  # data/obsx_obs.npy and data/pk_obs.npy from the model classes. Uncomment for analysis.
+  # obsx:
+  #   # Dirty images (B, 2, 128, 128) real [mK], pixel-aligned with `image`.
+  #   parents: [x]
+  #   simulator:
+  #     _target_: model.DirtyImageFromUV
+  #   # observed: "data/obsx_obs.npy"
+  #
+  # pk_obs:
+  #   # Azimuthally averaged P(k) of each subset's dirty image (B, 2, n_bins).
+  #   parents: [obsx]
+  #   simulator:
+  #     _target_: model.PkFromDirtyImage
+  #   # observed: "data/pk_obs.npy"   # (stage-2 evidence in run_01-run_08, with V_ref)
 
-  pk_obs:
-    # Azimuthally averaged P(k) of each subset's dirty image (B, 2, n_bins). Diagnostic since
-    # stage 2 uses pk_cal (calibrated image); not used by any estimator.
-    parents: [obsx]
-    simulator:
-      _target_: model.PkFromDirtyImage
-    # observed: "data/pk_obs.npy"   # (stage-2 evidence in run_01-run_08, with V_ref)
   x_cal:
     # x calibrated with estimated gains (B, 2, 128, 128): x / (uv map of ĝ / integrations per
     # pixel), unsampled pixels 0 (func.calibrate_uv). ĝ = the MEAN gains of the batch (complex
@@ -515,6 +540,8 @@ graph:
     parents: [x, gains]
     simulator:
       _target_: model.CalibratedUV
+    ray:
+      num_gpus: 0.02
     # Batches of 512 (= buffer.simulate_count), so the batch estimate is never over a few samples
     sample_chunk_size: 512
   obsx_cal:
@@ -522,22 +549,29 @@ graph:
     parents: [x_cal]
     simulator:
       _target_: model.DirtyImageFromUV
+    ray:
+      num_gpus: 0.02
   pk_cal:
     # P(k) of each subset's corrected image (B, 2, n_bins): stage-2 evidence. The observation
     # (scripts/gen_mock_data.py) is x_obs calibrated with the exact true gains.
     parents: [obsx_cal]
     simulator:
       _target_: model.PkFromDirtyImage
+    ray:
+      num_gpus: 0.02
     observed: "data/pk_cal_obs.npy"
 
   V_ref:
-    # Reference visibilities G S_ref G† + noise (B, 307, 307) complex. S_ref (the known
-    # calibrator at the beam centre) is fixed and built in model.py from src/settings.py.
-    # Baselines with an off antenna carry no signal and no noise.
+    # Reference visibilities G S_ref G† + noise (B, N_ON, N_ON) complex, on the antennas that are
+    # on only (settings.ON_ANT, sorted by antenna index: 107 x 107 for the default layout).
+    # S_ref (the known calibrator at the beam centre) is fixed and built in model.py from
+    # src/settings.py. Baselines with an off antenna carry no signal and no noise, so they are dropped.
     parents: [gains]
     simulator:
       _target_: model.ReferenceVisFromGains
-    sample_chunk_size: 128   # (B, 307, 307) complex intermediates
+    ray:
+      num_gpus: 0.02
+    sample_chunk_size: 128   # (B, 307, 307) complex intermediates (noise), stored (B, N_ON, N_ON)
     observed: "data/V_ref_obs.npy"
 
   # ── Dense science path (disabled) ─────────────────────────────────────────

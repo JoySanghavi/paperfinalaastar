@@ -152,6 +152,21 @@ def check_antenna_layout(reference, known, uncal, off) -> int:
     return n
 
 
+
+def on_positions(idx, on=None) -> np.ndarray:
+    """
+    Positions of antenna indices `idx` in the sorted on-antenna list `on` (default settings.ON_ANT),
+    i.e. their row / column in V_ref (stored on the on antennas only). Asserts every idx is on.
+    With the default layout (antennas 0 .. 106 on) positions equal indices.
+    """
+    on = np.asarray(settings.ON_ANT if on is None else on, dtype=np.int64)
+    idx = np.asarray(idx, dtype=np.int64)
+    pos = np.searchsorted(on, idx)
+    assert np.all(pos < len(on)) and np.array_equal(on[np.minimum(pos, len(on) - 1)], idx), \
+        f"antennas {idx[~np.isin(idx, on)]} are not on (reference / known / uncalibrated)"
+    return pos
+
+
 def theta_to_gains(theta: torch.Tensor, reference=settings.REF_ANT, known=settings.KNOWN_ANT,
                    uncal=settings.UNCAL_ANT, off=settings.OFF_ANT) -> torch.Tensor:
     """
@@ -363,11 +378,18 @@ class DensityField2D:
         Hermitian unit noise coloured by sqrt(P / (dx dy)), then irfft2 (ortho):
         <|δ̃_ortho|²> = P / (dx dy), the inverse of PowerSpectrumMeasurer's P = |δ̃_ortho|² dx dy,
         so the measured P(k) equals the analytic one at any BoxSize.
+
+        δ is clipped at -1 so that T_b = T0 (1 + δ) >= 0 (a clipped pixel is an empty / ionised one).
+        The Gaussian field only goes below -1 in the prior corner with large A, steep n1, shallow n2
+        and high k_break: (1.3, -1.5, -1.0, -0.5) has σ_δ = 1.06 and 17 % of pixels clipped; at the
+        truth ~1e-5 of pixels (none in the TRUE_FIELD_SEED realisation). There the measured P(k) is
+        no longer exactly the analytic one; elsewhere the field is the unclipped Gaussian one.
         """
         cfg = self.config
         pk = power_spectrum_2d(self.k, A, n1, n2, k_break) / (cfg.dx * cfg.dy)
         noise = generate_hermitian_noise(len(A), cfg.shape, cfg.shape, cfg.device, seed=seed)
-        return torch.fft.irfft2(noise * torch.sqrt(pk), s=(cfg.shape, cfg.shape), norm="ortho")
+        delta = torch.fft.irfft2(noise * torch.sqrt(pk), s=(cfg.shape, cfg.shape), norm="ortho")
+        return delta.clamp(min=-1.0)
 
 
 def mean_brightness_temperature(z: float, h: float, omegab: float, omegam: float, yp: float) -> float:

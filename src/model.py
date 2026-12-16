@@ -95,6 +95,11 @@ BEAM_CENTRE_GAUSSIAN = func.gaussian_2d(size=config.shape, sigma=config.sigma, d
 # (To calibrate on an external sky model instead, load it here.)
 S_REF = sky_matrix(func.image_to_uv(settings.CALIBRATOR_FLUX * BEAM_CENTRE_GAUSSIAN[None]))[0]
 
+# V_ref is stored on the antennas that are on only (settings.ON_ANT, sorted): the off rows / columns
+# are always 0, and dropping them cuts the per-sample buffer (307² → 107² for the default layout).
+ON_ANT   = torch.as_tensor(settings.ON_ANT, dtype=torch.long, device=device)
+N_ON     = len(settings.ON_ANT)
+
 
 class _NoiseNode:
     """
@@ -138,9 +143,15 @@ class GainsFromZ:
 
 
 class UVTracksFromGains:
-    """stacked_uv: gain-weighted UV maps (B, S, H, W), Σ_track t · g_i conj(g_j) per pixel."""
+    """
+    stacked_uv: gain-weighted UV maps (B, S, H, W), Σ_track t · g_i conj(g_j) per pixel.
+
+    The gains arrive from falcon as float64; they are cast to float32 (as in ReferenceVisFromGains)
+    so the UV chain (stacked_uv → tracked_uv → normed_tracked_uv → x → x_cal) is complex64:
+    half the buffer memory, and pk_cal is measured in float32 anyway (PkFromDirtyImage).
+    """
     def simulate_batch(self, batch_size, gains):
-        return _numpy(uv_maps(_tensor(gains)))
+        return _numpy(uv_maps(_tensor(gains, dtype=torch.float32)))
 
 
 # ===========================================================================
@@ -148,9 +159,15 @@ class UVTracksFromGains:
 # ===========================================================================
 
 class DensityFromPw:
-    """df: density contrast δ (B, H, W) from pw = [log10(A), n1, n2, log10(k_break)]."""
+    """
+    df: density contrast δ (B, H, W) float32 from pw = [log10(A), n1, n2, log10(k_break)].
+
+    The power spectrum is evaluated from pw in its own precision (float64 from falcon); the field is
+    returned as float32, so the sky chain (df → bt → image → uvimage) is float32 / complex64. The
+    white-noise draw is float32 already, so the realisation is unchanged up to rounding.
+    """
     def simulate_batch(self, batch_size, pw):
-        return _numpy(density_sim.sample_field(*func.pw_to_params(_tensor(pw))))
+        return _numpy(density_sim.sample_field(*func.pw_to_params(_tensor(pw))).float())
 
 
 class BrightnessFromDensity:
@@ -266,17 +283,22 @@ class PkFromDirtyImage:
 
 class ReferenceVisFromGains(_NoiseNode):
     """
-    V_ref: reference visibilities (B, N, N) = G S_ref G† + NOISE_STD · N.
+    V_ref: reference visibilities (B, N_ON, N_ON) = G S_ref G† + NOISE_STD · N on the antennas that
+    are on (settings.ON_ANT, sorted by antenna index): V_ref[a, b] is baseline (ON_ANT[a], ON_ANT[b]).
 
     V[i, j] = g_i S_ref[i, j] conj(g_j) (outer product, no (B, N, N) gain matrices needed);
     N is Hermitian with std 1 / sqrt(n_ij), zero on unobserved baselines and the diagonal.
+    Baselines with an off antenna carry no signal and no noise, so dropping them loses nothing.
+    The full (B, N, N) matrix is formed first and then restricted to the on block, so the values
+    are bit-identical to the full-matrix version (slicing before the product changes the float32
+    rounding by 1 ulp: torch picks a different complex-multiply kernel for the smaller shape).
     ReferenceVisFromGains(noise_std=0.0): noise-free.
     """
     def simulate_batch(self, batch_size, gains):
         g = func.gains_to_complex(_tensor(gains, dtype=torch.float32))            # (B, N)
         V_ref = g[:, :, None] * S_REF[None] * g.conj()[:, None, :]
         V_ref = V_ref + self.std * sky_matrix.noise(len(g))
-        return _numpy(V_ref)
+        return _numpy(V_ref[:, ON_ANT][:, :, ON_ANT])                           # (B, N_ON, N_ON)
 
 
 class SkyMatrixFromUVSky:

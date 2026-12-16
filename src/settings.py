@@ -62,6 +62,10 @@ REF_ANT   = np.array([0])
 KNOWN_ANT = np.array([], dtype=int)
 UNCAL_ANT = np.arange(1, 107)
 OFF_ANT   = np.arange(107, 307)
+# Antennas that are on (reference, known, uncalibrated), sorted by antenna index. V_ref is stored on
+# these only: V_ref[a, b] = full matrix [ON_ANT[a], ON_ANT[b]] (antenna order and i < j kept; the off
+# rows / columns are always 0 and dropped). functionlistnew.on_positions maps antenna index → position.
+ON_ANT    = np.sort(np.concatenate([REF_ANT, KNOWN_ANT, UNCAL_ANT]).astype(int))
 
 # Gain prior of the uncalibrated antennas: g = (1 + r) e^{iθ}, z interleaved (r_0, θ_0, r_1, θ_1, ...)
 # with r ~ normal(0, GAIN_R_STD) and θ ~ normal(0, GAIN_TH_STD) (falcon priors in config.yml).
@@ -94,7 +98,7 @@ GAIN_TH_STD   = 0.5
 # while 3.632 MHz spans ~64 Mpc along the line of sight (which would lower the 21-cm fluctuations),
 # so with this noise the signal-to-noise is optimistic.
 DNU_SLICE_HZ = 227.0e3                 # one 4 Mpc slice: the dnu the 0.9930 Jy above was computed for
-DNU_HZ       = 16 * DNU_SLICE_HZ       # channel width of the noise: 3.632 MHz
+DNU_HZ       = 25 * DNU_SLICE_HZ       # channel width of the noise: 3.632 MHz
 NOISE_STD    = 0.9930 * (DNU_SLICE_HZ / DNU_HZ) ** 0.5   # [Jy] = 0.24825
 NOISE_UNIT   = "Jy"
 # Observing time: the 4 h track (PADDED_PATH) is observed on N_DAYS days with the same UV coverage

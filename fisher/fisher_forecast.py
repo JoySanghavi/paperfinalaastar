@@ -164,7 +164,7 @@ foreground  = settings.SCIENCE_FOREGROUND_FLUX * model.BEAM_CENTRE_GAUSSIAN   # 
 # FIXED gains  ->  UV sampling maps are constant across all realizations
 # ---------------------------------------------------------------------------
 true_gains = func.z_to_gains(true_z.to(device))     # (1, 2*nant)
-stacked_uv = model.uv_maps(true_gains)                   # (1, 2, 128, 128), fixed
+stacked_uv = model.uv_maps(true_gains.float())           # (1, 2, 128, 128) complex64, fixed (as model.UVTracksFromGains)
 unit_uv    = model.UNIT_UV                               # (1, 2, 128, 128), fixed
 
 # True power-spectrum parameters as a theta vector [log10(A), n1, n2, log10(k_break)].
