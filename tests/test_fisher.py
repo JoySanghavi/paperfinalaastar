@@ -125,7 +125,23 @@ class TestAssembly(unittest.TestCase):
         C = np.array([[2.0, 0.5], [0.5, 1.0]])
         np.testing.assert_allclose(fa.safe_inv(C), np.linalg.inv(C))
         singular = np.diag([1.0, 1e-14])                        # cond 1e14 > threshold -> pinv
-        np.testing.assert_allclose(quiet(fa.safe_inv, singular), np.linalg.pinv(singular))
+        # the near-null direction is dropped, not inverted to 1e14
+        np.testing.assert_allclose(quiet(fa.safe_inv, singular), np.diag([1.0, 0.0]), atol=1e-12)
+
+    def test_duplicate_bins_give_the_fisher_of_the_unique_bins(self):
+        # Noise-free, some low-k bins are identical in both UV subsets (up to float32 round-off).
+        # The forecast must equal the one without the duplicate, and be reproducible.
+        res, G, cov = toy_bundle()
+        rng = np.random.default_rng(1)
+        R = res["pk_realizations"]
+        dup = R[:, :1] * (1 + 1e-7 * rng.standard_normal((R.shape[0], 1)))   # bin 0 again + round-off
+        res_dup = dict(res, pk_realizations=np.hstack([R, dup]),
+                       pk_grad_log=np.hstack([res["pk_grad_log"], res["pk_grad_log"][:, :1] * (1 + 1e-6)]))
+        out = quiet(fa.assemble, res_dup, "log", "mean_only")
+        ref = fa.assemble(res, "log", "mean_only")
+        h_ratio = fa.hartlap_factor(*R.shape) / fa.hartlap_factor(R.shape[0], R.shape[1] + 1)
+        np.testing.assert_allclose(out["F"] * h_ratio, ref["F"], rtol=1e-5)   # 1e-6 gradient offset
+        np.testing.assert_array_equal(out["F"], quiet(fa.assemble, res_dup, "log", "mean_only")["F"])
 
 
 class TestConfig(unittest.TestCase):
@@ -155,7 +171,7 @@ class TestBundle(unittest.TestCase):
 
     def test_complete(self):
         need = {"pk_cov", "pk_mean_data", "pk_realizations", "k_valid", "subset_valid", "valid_mask",
-                "true_k", "true_pw",
+                "true_k", "true_pw", "true_z", "data_vector",
                 "pk_grad", "pk_grad_log", "pk_model_fid", "fd_steps", "fd_convergence",
                 "fisher_matrix", "param_cov", "fisher_sigma", "fisher_sigma_data", "fisher_prior",
                 "prior_bounds", "with_prior", "data_space", "fisher_mode"}
@@ -168,7 +184,7 @@ class TestBundle(unittest.TestCase):
         self.assertEqual(R["k_valid"].shape, (n_valid,))
         self.assertEqual(R["pk_cov"].shape, (n_valid, n_valid))
         self.assertEqual(R["pk_grad"].shape, (len(settings.PW_NAMES), n_valid))
-        # data vector = the band powers of every UV subset, concatenated (as pk_obs)
+        # data vector = the band powers of every UV subset, concatenated (as pk_cal)
         n_sub, n_bins = settings.N_SUBSETS, len(R["true_k"])
         self.assertEqual(R["valid_mask"].shape, (n_sub * n_bins,))
         np.testing.assert_allclose(R["k_valid"], np.tile(R["true_k"], n_sub)[R["valid_mask"]])
@@ -178,14 +194,27 @@ class TestBundle(unittest.TestCase):
 
     def test_matches_settings_and_config(self):
         np.testing.assert_allclose(self.R["true_pw"][0], settings.TRUE_PW)
+        self.assertIn("true_z", self.R, "bundle has no true_z: made before the polar gain prior, "
+                                        "re-run python fisher/fisher_forecast.py")
+        n_uncal = len(settings.UNCAL_ANT)
+        np.testing.assert_array_equal(self.R["true_z"], settings.true_z(n_uncal).numpy(),
+                                      "fixed true gains differ from settings.true_z: "
+                                      "re-run python fisher/fisher_forecast.py")
         np.testing.assert_allclose(self.R["prior_bounds"], fcfg.PRIOR_BOUNDS)
+        self.assertEqual(str(self.R.get("data_vector", "pk_obs")), "pk_cal",
+                         "bundle forecasts the dirty pk_obs; stage 2 uses pk_cal: "
+                         "re-run python fisher/fisher_forecast.py")
 
     def test_covariance_positive_definite(self):
         self.assertTrue(np.all(np.linalg.eigvalsh(self.R["pk_cov"]) > 0))
 
     def test_gradient_converged_and_linear_in_A(self):
         R = self.R
-        self.assertTrue(np.all(R["fd_convergence"][np.isfinite(R["fd_convergence"])] < 0.01))
+        # The linear-space step must converge only for a linear forecast: at the k_break kink it can
+        # exceed 1% while the log-space one (checked below) does not; bundle of 2026-12-08: 1.17% vs
+        # 0.73%. A DATA_SPACE = "log" forecast never reads the linear gradient.
+        if fcfg.DATA_SPACE == "linear":
+            self.assertTrue(np.all(R["fd_convergence"][np.isfinite(R["fd_convergence"])] < 0.01))
         # band power is linear in A, so d<P>/d log10(A) = ln(10) <P>
         rel = np.abs(R["pk_grad"][0] - np.log(10) * R["pk_model_fid"]) / np.abs(np.log(10) * R["pk_model_fid"])
         self.assertLess(np.median(rel), 1e-2)

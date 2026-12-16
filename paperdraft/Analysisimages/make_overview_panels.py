@@ -35,9 +35,13 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import functionlistnew as func                                # noqa: E402
+import gain_formats                                           # noqa: E402
 import settings                                               # noqa: E402
 
-RUN      = "run_06"     # posterior samples used (same run as notebooks/plot_posteriors.ipynb)
+RUN      = "run_06"     # posterior samples used (same run as notebooks/plot_posteriors.ipynb).
+                       # Any run: its gain format (square / polar_warp / r_theta, src/gain_formats.py)
+                       # is read from output/RUN/config.yml. The true gains are drawn only if that
+                       # format equals the current config.yml's (data/true_z.npy is in that format).
 RNG_SEED = 3            # picks the one posterior sample shown in both P(k) and gain panels
 SUBSET   = 0            # UV subset shown for I_obs (0 = full array, 1 = antennas 90-106 only)
 
@@ -122,7 +126,7 @@ obsx    = np.load(DATA / "obsx_obs.npy")            # (2, H, W) dirty uncalibrat
 V_ref   = np.load(DATA / "V_ref_obs.npy")           # (NANT, NANT) calibrator visibilities
 k       = np.load(DATA / "true_k.npy")              # (n_bins,) [Mpc^-1]
 true_pw = np.load(DATA / "true_pw.npy")             # (1, 4) [log10 A, n1, n2, log10 k_b]
-true_z  = np.load(DATA / "true_z.npy")[0]           # (2 N_uncal,) interleaved [Re, Im, ...]
+true_z  = np.load(DATA / "true_z.npy")[0]           # (2 N_uncal,) current format: (r, θ) per antenna
 
 files = sorted(glob.glob(str(ROOT / "output" / RUN / "samples" / "posterior" / "*.npz")))
 assert files, f"no posterior samples in output/{RUN}/samples/posterior"
@@ -132,9 +136,19 @@ pw_s, z_s = sample["pw"], sample["z"]
 print(f"[{RUN}] {len(files)} samples, showing {Path(files[pick]).name}: pw = {np.round(pw_s, 3)}")
 
 
-def to_gains(z):
-    """z interleaved [Re z_1, Im z_1, ...] → g_a = (1 + Re z_a) + i Im z_a (uncalibrated antennas)."""
-    return (1.0 + z[0::2]) + 1j * z[1::2]
+import yaml                                                   # noqa: E402
+FMT       = gain_formats.detect_format(yaml.safe_load((ROOT / "output" / RUN / "config.yml").read_text()))
+CUR_FMT   = gain_formats.current_format()
+HAS_TRUTH = FMT == CUR_FMT
+print(f"[INFO] {RUN} gain format {FMT}: {gain_formats.FORMATS[FMT]}")
+if not HAS_TRUTH:
+    print(f"[WARN] {RUN} is in the {FMT} format, data/true_z.npy in {CUR_FMT}: "
+          f"the gain panel shows the sample only, without the true gains")
+
+
+def to_gains(z, fmt):
+    """z (2 N_uncal,) in format fmt → complex gains of the uncalibrated antennas."""
+    return gain_formats.z_to_complex_gains(fmt, np.asarray(z)[None])[0]
 
 
 def p_delta(pw):
@@ -154,9 +168,11 @@ rel = np.max(np.abs(pk_true / pk_analytic_ref - 1))
 print(f"[{'PASS' if rel < 1e-4 else 'FAIL'}] T0² P_δ(true) vs data/test/pk_analytic.npy, "
       f"max rel diff {rel:.1e} (T0 = {np.sqrt(T0sq):.2f} mK)")
 
-g_true, g_s = to_gains(true_z), to_gains(z_s)
-print(f"[INFO] mean |g_sample - g_true| = {np.mean(np.abs(g_s - g_true)):.3f} "
-      f"over {len(g_true)} antennas")
+g_s    = to_gains(z_s, FMT)
+g_true = to_gains(true_z, CUR_FMT) if HAS_TRUTH else None
+if HAS_TRUTH:
+    print(f"[INFO] mean |g_sample - g_true| = {np.mean(np.abs(g_s - g_true)):.3f} "
+          f"over {len(g_true)} antennas")
 
 # ---------------------------------------------------------------------------
 # I_obs: dirty uncalibrated science image (no axes, thin frame)
@@ -213,13 +229,18 @@ save(fig, "calibrator")
 # ---------------------------------------------------------------------------
 # Calibrator dirty image: iFFT of the gridded, gain-weighted visibilities above (unsampled
 # cells = 0), the same uv_to_image(mask(g) · FFT(sky)) path as the dirty images in data/test.
-# For the point-like calibrator this is the gain-corrupted PSF, centred on the phase centre.
+# For the point-like calibrator this is the gain-corrupted PSF. With the polar gain prior the
+# phases are uniform on the circle, so the PSF is scrambled and need not peak on the phase centre
+# (it did for the old near-unit gains): the peak position is reported, not checked. The image must
+# still be real (Hermitian uv data).
 # ---------------------------------------------------------------------------
-dirty_cal = func.uv_to_image(torch.from_numpy(np.nan_to_num(uv_fft))).real.numpy()
+dirty_cal_c = func.uv_to_image(torch.from_numpy(np.nan_to_num(uv_fft))).numpy()
+dirty_cal = dirty_cal_c.real
 peak_yx = np.unravel_index(np.argmax(dirty_cal), dirty_cal.shape)
-print(f"[{'PASS' if peak_yx == (N // 2, N // 2) else 'FAIL'}] calibrator dirty image peaks at "
-      f"{tuple(int(v) for v in peak_yx)} (phase centre {N // 2, N // 2}); "
-      f"max |imag| / peak = {np.abs(func.uv_to_image(torch.from_numpy(np.nan_to_num(uv_fft))).imag.numpy()).max() / dirty_cal.max():.1e}")
+imag_rel = np.abs(dirty_cal_c.imag).max() / np.abs(dirty_cal).max()
+print(f"[INFO] calibrator dirty image peaks at {tuple(int(v) for v in peak_yx)} "
+      f"(phase centre {N // 2, N // 2}; gain phases scramble the PSF)")
+print(f"[{'PASS' if imag_rel < 1e-6 else 'FAIL'}] calibrator dirty image is real: max |imag| / max |real| = {imag_rel:.1e}")
 
 pk = dirty_cal.max()
 yy, xx = np.indices(dirty_cal.shape) - N // 2
@@ -252,23 +273,23 @@ save(fig, "pk_sample")
 # Gains: one posterior sample vs the true gains in the complex plane
 # ---------------------------------------------------------------------------
 fig, ax = plt.subplots(figsize=PLOT_SIZE)
-ax.axhline(0, color=INK2, lw=0.4, ls=":", zorder=0); ax.axvline(1, color=INK2, lw=0.4, ls=":", zorder=0)
+ax.axhline(0, color=INK2, lw=0.4, ls=":", zorder=0); ax.axvline(0, color=INK2, lw=0.4, ls=":", zorder=0)
 # no connecting lines (too busy at 3 cm): truth as small grey rings, the sample as orange dots
-ax.scatter(g_true.real, g_true.imag, s=9, facecolors="none", edgecolors="#9a9a9a", linewidths=0.45,
-           label="truth")
+if HAS_TRUTH:
+    ax.scatter(g_true.real, g_true.imag, s=9, facecolors="none", edgecolors="#9a9a9a", linewidths=0.45,
+               label="truth")
 ax.scatter(g_s.real, g_s.imag, s=3.5, color=G_C, edgecolors="none", alpha=0.95, label="sample",
            zorder=3)
-# Im axis ON Re(g) = 0: the x-range starts at 0, so the left spine is the Re(g) = 0 line;
-# y symmetric about 0; equal aspect via the box, not the limits (keeps the axis at 0)
-allg = np.concatenate([g_true, g_s])
-assert allg.real.min() >= 0, "a gain has Re g < 0: the Im axis at Re g = 0 would cut through the data"
-ax.set_xlim(0, allg.real.max() + 0.12)
-ym = np.abs(allg.imag).max() + 0.12
-ax.set_ylim(-ym, ym)
+# Phases are uniform on the circle, so the gains fill an annulus around 0: symmetric limits,
+# unit circle (|g| = 1, dotted) in place of the Re g = 1 line; equal aspect via the box
+allg = g_s if g_true is None else np.concatenate([g_true, g_s])
+lim = np.abs(allg).max() + 0.12
+ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim)
+ax.add_patch(plt.Circle((0, 0), 1.0, fill=False, color=INK2, lw=0.4, ls=":", zorder=0))
 ax.set_aspect("equal", adjustable="box")
 arrow_axes(ax)
-# only the reference values: Re g = 0, 1 (1 = unit gain, dotted line) and Im g = 0 (dotted line)
-ax.set_xticks([0, 1]); ax.set_yticks([0])
+# only the reference values: Re g = -1, 0, 1 and Im g = -1, 0, 1
+ax.set_xticks([-1, 0, 1]); ax.set_yticks([-1, 0, 1])
 ax.tick_params(length=2, width=0.6, pad=1, labelsize=6, colors=INK)
 ax.set_xlabel(r"$\Re(g)$", labelpad=1); ax.set_ylabel(r"$\Im(g)$", labelpad=1)
 ax.legend(loc="lower left", ncol=2, bbox_to_anchor=(0.0, 0.98), handletextpad=0.1,

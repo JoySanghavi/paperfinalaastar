@@ -88,7 +88,7 @@ true_z = torch.from_numpy(np.load(DATA / "true_z.npy"))       # (1, 2 N_UNCAL)
 padded = torch.load(settings.PADDED_PATH, map_location="cpu", weights_only=True)
 config = func.SimulationConfig(nant=func.nant_from_padded(padded), padded=padded, device="cpu",
                                subsetindex=func.split_indices(padded.shape[0], settings.N_SUBSETS))
-gains  = func.theta_to_gains(true_z)                           # (1, 2 NANT) interleaved
+gains  = func.z_to_gains(true_z)                               # (1, 2 NANT) interleaved
 uvmap  = func.UVMapGenerator(config)(gains)[0, SUBSET]         # Σ t g_p g_q*  per cell
 unit   = func.UnitUVMapGenerator(config)()[0, SUBSET].real     # Σ t           per cell (n_B)
 G_uv   = torch.where(unit > 0, uvmap / unit.clamp(min=1e-30), torch.zeros_like(uvmap))  # FFT order

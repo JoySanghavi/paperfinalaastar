@@ -60,7 +60,7 @@ def instrument():
         UV_gen=func.UVMapGenerator(config),
         unit_uv=func.UnitUVMapGenerator(config)(),          # (1, 2, N, N)
         dense=dense,
-        true_gains=func.theta_to_gains(true_z).to(device),
+        true_gains=func.z_to_gains(true_z).to(device),
         unit_gains=func.unit_gains(device),
     )
 

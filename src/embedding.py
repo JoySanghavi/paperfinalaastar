@@ -8,7 +8,16 @@ reference antenna (g_r = 1). The class names say "first row": the default refere
       VRefFirstRowEmbedding   [Re, Im] of the observed reference row of V_ref,
                               uncalibrated antennas j only
       VRefUpperTriEmbedding   [Re, Im] of every observed baseline (strict upper triangle)
-  Stage 2  q(pw | pk_obs, V_ref)
+      VRefPolarEmbedding      reference row as polar features per antenna: [|v|, cos arg v, sin arg v] (run_09)
+      VRefAmpPhaseEmbedding   reference row as [|v|, arg v] per antenna, affine in z (current),
+                              normalised with frozen constants (data/vref_norm.npz)
+  Stage 2  q(pw | pk_cal)  (current)  /  q(pw | pk_obs, V_ref)  (run_01-run_08)
+      PkEmbedding             MLP(log10 P(k)) of the calibrated image, no V_ref; log10 P(k)
+                              normalised per bin with frozen constants (data/pk_cal_norm.npz)
+
+Frozen normalisation: (x - mu) / sd with mu, sd computed ONCE from prior-predictive simulations
+by scripts/gen_mock_data.py, the same for every simulation and the observation (absolute levels
+such as log A and the gain amplitudes are kept; nothing is per sample or updated in training).
       PkVRefEmbedding         MLP(log10 P(k)) + [Re, Im] of the V_ref reference row
       PkVRefUpperEmbedding    MLP(log10 P(k)) + [Re, Im] of every observed baseline
       ImageVRefEmbedding      CNN(obsx)       + [Re, Im] of the V_ref reference row
@@ -34,6 +43,7 @@ Entries that are always zero (unobserved and off baselines in V_ref, empty k-bin
 are removed by MaskedFlatten, using a non-zero test on the first batch seen.
 """
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -46,6 +56,21 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 
 def _to_tensor(x, dtype):
     return torch.as_tensor(x, dtype=dtype, device=device)
+
+
+def load_norm(name):
+    """
+    Frozen input normalisation (mu, sd) float64 tensors from data/<name>, written once by
+    scripts/gen_mock_data.py from prior-predictive simulations. The same affine map
+    (x - mu) / sd is applied to every simulation and to the observation, so absolute levels
+    (log A, gain amplitudes) are kept; nothing is estimated per sample or updated in training.
+    """
+    path = settings.DATA_DIR / name
+    if not path.exists():
+        raise FileNotFoundError(f"{path} is missing: run `python scripts/gen_mock_data.py`")
+    with np.load(path) as f:
+        return (torch.as_tensor(f["mu"], dtype=torch.float64).reshape(-1),
+                torch.as_tensor(f["sd"], dtype=torch.float64).reshape(-1))
 
 
 # ===========================================================================
@@ -178,6 +203,73 @@ class VRefUpperTriEmbedding(VRefFirstRowEmbedding):
         self.row = VRefUpper()
 
 
+class VRefPolarEmbedding(nn.Module):
+    """
+    Polar features of the observed reference row v_j = V_ref[r, j], no learnable parameters.
+
+    With z = (r_j, θ_j) and g_j = (1 + r_j) e^{iθ_j}, v_j = S_ref conj(g_j): |v_j| is affine in r_j
+    and arg v_j = -θ_j (+ the calibrator phase). The network learns both maps; S_ref is not used.
+    No rescaling: falcon's Gaussian estimator whitens every input feature by its running mean/std.
+
+    Input:  V_ref (B, N, N) complex
+    Output: (B, 3M) float64 — [|v_j| (M), cos arg v_j (M), sin arg v_j (M)] over the M uncalibrated
+            antennas j (M = 106 for the default layout).
+    """
+    def __init__(self):
+        super().__init__()
+        self.row = VRefRow(uncal_only=True)
+
+    def forward(self, V_ref):
+        row = self.row(V_ref).to(torch.complex128)
+        ang = torch.angle(row)
+        return torch.cat([row.abs(), torch.cos(ang), torch.sin(ang)], dim=-1)
+
+
+class VRefAmpPhaseEmbedding(nn.Module):
+    """
+    Amplitude and raw phase of the observed reference row v_j = V_ref[r, j], no learnable parameters.
+
+    v_j = S_ref conj(g_j) with g_j = (1 + r_j) e^{iθ_j}: |v_j| = |S_ref| (1 + r_j) and
+    arg v_j = -θ_j + arg S_ref, so both blocks are affine in z (one feature per parameter) and the
+    MLP only has to learn a near-identity map. S_ref is not used: the frozen normalisation below
+    (data/vref_norm.npz) absorbs the |S_ref| scale and the arg S_ref offset.
+
+    Why not cos/sin (VRefPolarEmbedding): θ then enters nonlinearly, and the 256-wide ReLU MLP of
+    output/run_09 could not represent 212 such maps at once (θ posterior barely left the prior).
+
+    The raw phase is only safe without wrap-around at ±π: it needs arg S_ref = 0 (calibrator at
+    the phase centre, S_ref real) and θ inside (-π, π). With the prior normal(0, 0.5) |θ| > π is a 6.3σ event (run_11's
+    normal(0, 1.0): 3.1σ, such prior draws alias by 2π). A uniform(-π, π) θ prior (output/run_08) would break it.
+
+    Frozen normalisation: the features are returned as ([|v|, arg v] - mu) / sd, with mu, sd per
+    feature from prior-predictive simulations (data/vref_norm.npz, scripts/gen_mock_data.py), so
+    they are ~N(0, 1) under the prior. S_ref is not used. One affine map for every sample: the
+    absolute gain amplitude and phase are kept. falcon's running whitening still acts on top.
+
+    Input:  V_ref (B, N, N) complex
+    Output: (B, 2M) float64 — normalised [|v_j| (M), arg v_j (M)] over the M uncalibrated antennas j
+            (M = 106 for the default layout).
+    """
+    NORM_FILE = "vref_norm.npz"
+
+    def __init__(self):
+        super().__init__()
+        self.row = VRefRow(uncal_only=True)
+        mu, sd = load_norm(self.NORM_FILE)
+        self.register_buffer("mu", mu, persistent=False)
+        self.register_buffer("sd", sd, persistent=False)
+
+    @staticmethod
+    def raw_features(row):
+        """(B, M) complex reference row → (B, 2M) float64 [|v|, arg v] (before normalisation)."""
+        row = row.to(torch.complex128)
+        return torch.cat([row.abs(), torch.angle(row)], dim=-1)
+
+    def forward(self, V_ref):
+        x = self.raw_features(self.row(V_ref))
+        return (x - self.mu.to(x)) / self.sd.to(x)
+
+
 # ===========================================================================
 # Stage 2  —  q(pw | ·, V_ref)
 # ===========================================================================
@@ -188,11 +280,22 @@ class PkVRefEmbedding(_ObsVRefEmbedding):
              V_ref  (B, N, N)      complex
     Output:  (B, feat_dim + 2M) real
     """
+    NORM_FILE = None    # stage-1-era pk_obs input: no frozen normalisation (PkEmbedding sets one)
+
     def __init__(self, hidden_dim=256, feat_dim=128, roundoff_rtol=1e-11, log_floor=1e-15):
         super().__init__()
         self.roundoff_rtol = roundoff_rtol
         self.log_floor = log_floor
         self.flat = MaskedFlatten()                 # drops empty and no-data k-bins (zeroed below)
+        if self.NORM_FILE is not None:
+            # frozen per-(subset, bin) mean / std of log10 P(k), flattened to S * n_bins; NaN on bins
+            # without data (never kept by MaskedFlatten)
+            mu, sd = load_norm(self.NORM_FILE)
+            self.register_buffer("mu", mu, persistent=False)
+            self.register_buffer("sd", sd, persistent=False)
+        else:
+            self.mu = self.sd = None
+        self._norm_checked = False
         self.mlp = nn.Sequential(
             nn.LazyLinear(hidden_dim),
             nn.GELU(),
@@ -209,7 +312,35 @@ class PkVRefEmbedding(_ObsVRefEmbedding):
         # log keeps amplitude relationships; the floor only guards log(0): in ABSOLUTE terms bins
         # with data measure >= ~1e-3 (minimum over 1024 prior draws with random gains),
         # far above log_floor = 1e-15, so clamp leaves every data value unchanged
-        return self.mlp(torch.log10(x.clamp(min=self.log_floor)))
+        x = torch.log10(x.clamp(min=self.log_floor))
+        if self.mu is not None:
+            # frozen affine map per kept bin: (log10 P - mu) / sd, identical for every sample
+            idx = self.flat.indices
+            mu, sd = self.mu[idx].to(x), self.sd[idx].to(x)
+            if not self._norm_checked:
+                assert torch.isfinite(mu).all() and (sd > 0).all(), \
+                    f"{self.NORM_FILE}: no statistics for some k-bins with data (re-run scripts/gen_mock_data.py)"
+                self._norm_checked = True
+            x = (x - mu) / sd
+        return self.mlp(x)
+
+
+class PkEmbedding(PkVRefEmbedding):
+    """
+    Input:   pk_cal (B, S, n_bins) real — P(k) of the calibrated image obsx_cal per UV subset
+    Output:  (B, feat_dim) real — the P(k) encoder of PkVRefEmbedding, without V_ref
+
+    log10 P(k) is normalised per (subset, bin) with frozen constants from prior-predictive
+    simulations of pk_cal (data/pk_cal_norm.npz, scripts/gen_mock_data.py) before the MLP.
+    """
+    NORM_FILE = "pk_cal_norm.npz"
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        del self.row
+
+    def forward(self, pk):
+        return self.encode(pk)
 
 
 class PkVRefUpperEmbedding(PkVRefEmbedding):

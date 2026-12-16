@@ -3,10 +3,16 @@ Fisher forecast — STEP 1 (covariance) + STEP 2 (band-power gradient).
 
 We forecast the broken-power-law parameters theta = [log10(A), n1, n2, log10(k_break)]
 at FIXED true gains (the gains are NOT forecast parameters). The data vector is
-the band-power spectrum measured from the science observation, for each UV subset,
-concatenated — the pk_obs the SBI estimator sees:
+the band-power spectrum measured from the CALIBRATED science observation, for each UV subset,
+concatenated — the pk_cal the SBI estimator sees:
 
-    d = [P_0(k), P_1(k)]   measured from the dirty images obsx   (length n_subsets * n_bins)
+    d = [P_0(k), P_1(k)]   measured from the corrected images obsx_cal   (length n_subsets * n_bins)
+
+The observation is calibrated with the exact true gains (scripts/gen_mock_data.py,
+model.CalibratedUV(fixed_gains=...)), and so is every realisation here (func.calibrate_uv): with
+NOISE_STD = 0 the gains cancel, so this is the forecast for perfectly calibrated data. The SBI
+posterior also marginalises the residual calibration errors of its training simulations (batch-
+mean gains), so it should be no narrower than this.
 
 The two subsets image the same sky through different UV coverage, so their band powers are
 correlated; the covariance below carries that. Bins with no sampled UV mode in a subset (FFT
@@ -42,6 +48,11 @@ the end, so a failed run leaves no half-written / mismatched outputs). Its keys:
     valid_mask       — (n_subsets * n_bins,) bool  which raw bins were kept, subset-major
     true_pw          — (1, 4) true broken-power-law parameters (reference)
     true_k           — (n_bins,) all bin centres of one subset (reference)
+    data_vector      — "pk_cal": the P(k) of the calibrated image (bundles of the dirty pk_obs have
+                       no such key; tests/test_fisher.py flags them as stale)
+    true_z           — (1, 2 N_UNCAL) the fixed true gain parameters (gains = func.z_to_gains(true_z));
+                       tests/test_fisher.py checks them against settings.true_z, so a bundle made
+                       with other true gains is flagged as stale
   Step 2:
     pk_grad          — (4, n_valid) d<P>/dtheta, rows ordered as theta
     pk_grad_log      — (4, n_valid) d<ln P>/dtheta (Jensen-correct log-space gradient)
@@ -133,7 +144,8 @@ device = model.device
 # ---------------------------------------------------------------------------
 # True parameters and simulators — shared with the SBI pipeline
 # ---------------------------------------------------------------------------
-# True gains are FIXED here (not forecast): same true_z as scripts/gen_mock_data.py.
+# True gains are FIXED here (not forecast): same true_z as scripts/gen_mock_data.py, z = (r, θ)
+# per antenna mapped to g = (1 + r) e^{iθ} by func.z_to_gains (unit_uv below is the g = 1 map, func.unit_gains).
 true_z = settings.true_z(model.N_UNCAL)                     # (1, 2 N_UNCAL)
 true_log_A, true_n1, true_n2, true_log_k_break = settings.TRUE_PW
 
@@ -151,7 +163,7 @@ foreground  = settings.SCIENCE_FOREGROUND_FLUX * model.BEAM_CENTRE_GAUSSIAN   # 
 # ---------------------------------------------------------------------------
 # FIXED gains  ->  UV sampling maps are constant across all realizations
 # ---------------------------------------------------------------------------
-true_gains = func.theta_to_gains(true_z.to(device))   # (1, 2*nant)
+true_gains = func.z_to_gains(true_z.to(device))     # (1, 2*nant)
 stacked_uv = model.uv_maps(true_gains)                   # (1, 2, 128, 128), fixed
 unit_uv    = model.UNIT_UV                               # (1, 2, 128, 128), fixed
 
@@ -179,8 +191,9 @@ def cov_t(x: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def band_powers(delta_batch: torch.Tensor) -> torch.Tensor:
     """
-    Push a batch of density fields through the FIXED-gain instrument pipeline and
-    return the band-power data vector (the 2 UV subsets concatenated, as pk_obs).
+    Push a batch of density fields through the FIXED-gain instrument pipeline, calibrate with the
+    same fixed true gains, and return the band-power data vector (the 2 UV subsets concatenated,
+    as pk_cal).
 
     delta_batch : (b, 128, 128) real density fields
     returns     : (b, n_subsets * n_bins)   measured P(k), subset-major
@@ -200,7 +213,10 @@ def band_powers(delta_batch: torch.Tensor) -> torch.Tensor:
         # (skipped at zero noise so the RNG stream — and the forecast — stay unchanged)
         white  = torch.randn(normed.shape, device=device)
         normed = normed + torch.fft.fft2(white, norm="ortho") * (NOISE_STD * model.UV_NOISE_SCALE)
-    obsx     = func.uv_to_image(normed)                                # (b, 2, H, W)
+    # Calibrate with the exact true gains, as the observation (model.CalibratedUV(fixed_gains=
+    # true_gains)): x / (stacked_uv / unit_uv), unsampled pixels 0. Noise-free: the gains cancel.
+    x_cal    = func.calibrate_uv(normed, stacked_uv / unit_uv)
+    obsx     = func.uv_to_image(x_cal)                                 # (b, 2, H, W)
 
     b, s, H, W = obsx.shape
     _, pk_mean, _ = PK_measurer(obsx.real.reshape(b * s, H, W))
@@ -256,6 +272,7 @@ results = dict(
     pk_cov=pk_cov, pk_mean_data=pk_mean_data, pk_realizations=D_valid,
     k_valid=k_valid, subset_valid=subset_valid, valid_mask=valid_mask, true_k=k_all,
     true_pw=np.array([[true_log_A, true_n1, true_n2, true_log_k_break]]),
+    true_z=true_z.cpu().numpy(), data_vector=np.array("pk_cal"),
 )
 
 print("\n=== Step 1: data covariance built ===")

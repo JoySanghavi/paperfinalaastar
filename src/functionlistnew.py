@@ -18,12 +18,14 @@ Conventions (used everywhere in this project)
 Sections
 --------
   1. Configuration          SimulationConfig, nant_from_padded, split_indices
-  2. Gains                  check_antenna_layout, theta_to_gains, unit_gains,
+  2. Gains                  check_antenna_layout, theta_to_gains, z_to_perturbation,
+                            perturbation_to_z, z_to_gains, gain_amp_phase, unit_gains,
                             baseline_gains, visibilities_from_gains
   3. Image <-> UV           image_to_uv, uv_to_image
   4. Sky model              gaussian_2d, power_spectrum_2d, DensityField2D,
                             mean_brightness_temperature, BrightnessTemperature
-  5. Instrument: UV maps    UVMapGenerator, UnitUVMapGenerator, apply_uv_sampling
+  5. Instrument: UV maps    UVMapGenerator, UnitUVMapGenerator, apply_uv_sampling, calibrate_uv,
+                            batch_gain_estimate
   6. Instrument: dense      SkyMatrixGenerator  (S[i, j] per baseline, V = G S G†)
   7. Measurement            PowerSpectrumMeasurer, drop_roundoff_bins
   8. Units                  comoving_distance, mK_per_jansky, mK_to_jansky, jansky_to_mK
@@ -171,8 +173,44 @@ def theta_to_gains(theta: torch.Tensor, reference=settings.REF_ANT, known=settin
     return pert.reshape(len(theta), 2 * n)
 
 
+# --- Gain prior: z = (r, θ) per uncalibrated antenna  ↔  p = (1 + r) e^{iθ} - 1 -------------
+# config.yml: r ~ normal(0, settings.GAIN_R_STD), θ ~ normal(0, settings.GAIN_TH_STD), interleaved (r_0, θ_0, r_1, ...).
+# z = 0 is unit gain.
+
+def z_to_perturbation(z: torch.Tensor) -> torch.Tensor:
+    """z (B, 2 n) interleaved (r, θ)  →  p (B, 2 n) interleaved (Re, Im), g = 1 + p = (1 + r) e^{iθ}."""
+    assert z.ndim == 2 and z.size(1) % 2 == 0, f"Expected shape (B, 2*n), got {tuple(z.shape)}"
+    w = z.reshape(len(z), -1, 2)
+    amp, th = 1.0 + w[..., 0], w[..., 1]
+    p = torch.stack([amp * torch.cos(th) - 1.0, amp * torch.sin(th)], dim=-1)
+    return p.reshape(len(z), -1)
+
+
+def perturbation_to_z(p: torch.Tensor) -> torch.Tensor:
+    """Inverse of z_to_perturbation: p (B, 2 n), g = 1 + p  →  z = (|g| - 1, arg g), arg in (-π, π] (equal to θ for |θ| < π, the prior range in practice)."""
+    assert p.ndim == 2 and p.size(1) % 2 == 0, f"Expected shape (B, 2*n), got {tuple(p.shape)}"
+    w = p.reshape(len(p), -1, 2)
+    re, im = w[..., 0] + 1.0, w[..., 1]
+    z = torch.stack([torch.hypot(re, im) - 1.0, torch.atan2(im, re)], dim=-1)
+    return z.reshape(len(p), -1)
+
+
+def z_to_gains(z: torch.Tensor, **kwargs) -> torch.Tensor:
+    """z (B, 2 #uncal) interleaved (r, θ) → antenna gains (B, 2 n): theta_to_gains(z_to_perturbation(z))."""
+    return theta_to_gains(z_to_perturbation(z), **kwargs)
+
+
+def gain_amp_phase(gains: torch.Tensor):
+    """(B, 2 N) interleaved gains (or 1 + perturbations) → (|g|, arg g), each (B, N); arg in (-π, π]."""
+    g = gains_to_complex(gains)
+    return g.abs(), g.angle()
+
+
 def unit_gains(device=None) -> torch.Tensor:
-    """Gains of a perfectly calibrated instrument, (1, 2 n): g = 1, off antennas g = 0."""
+    """
+    Gains of a perfectly calibrated instrument, (1, 2 n): g = 1, off antennas g = 0.
+    Equal to z_to_gains(zeros): z = 0 is unit gain.
+    """
     return theta_to_gains(torch.zeros(1, 2 * len(settings.UNCAL_ANT), device=device))
 
 
@@ -468,6 +506,32 @@ def apply_uv_sampling(stacked: torch.Tensor, fourimag: torch.Tensor) -> torch.Te
     assert stacked.dim() == 4, \
         f"Expected stacked shape (B, num_subsets, H, W), got {tuple(stacked.shape)}"
     return stacked * fourimag.unsqueeze(1)
+
+
+def calibrate_uv(x: torch.Tensor, model_uv: torch.Tensor) -> torch.Tensor:
+    """
+    Calibrate normalised UV maps: x / model_uv, (B, S, H, W) / (1 or B, S, H, W).
+
+    model_uv is the normalised UV map of the calibration gains (gain-weighted map / integrations
+    per pixel). Non-finite results → 0: unsampled pixels (0/0) and pixels where model_uv = 0.
+    With model_uv built from the same gains as x, the gain effect cancels exactly.
+    """
+    out = x / model_uv
+    return torch.where(torch.isfinite(out), out, torch.zeros_like(out))
+
+
+def batch_gain_estimate(gains: torch.Tensor) -> torch.Tensor:
+    """
+    One gain estimate from a batch, (B, 2 N) interleaved → (1, 2 N) interleaved, same dtype:
+    ĝ_j = mean_b |g_bj| · exp(i arg mean_b g_bj)   (mean amplitude, circular-mean phase).
+
+    The plain complex mean shrinks when the phases scatter (|E e^{iφ}| = e^{-σ²/2} for a phase
+    spread σ), which inflates the calibrated P(k) by ~e^{2σ²}. This estimate keeps the mean
+    amplitude. Off antennas (g = 0) stay 0.
+    """
+    g = gains_to_complex(gains)
+    g_hat = g.abs().mean(dim=0, keepdim=True) * torch.exp(1j * torch.angle(g.mean(dim=0, keepdim=True)))
+    return torch.view_as_real(g_hat.to(g.dtype)).reshape(1, -1)
 
 
 # ===========================================================================

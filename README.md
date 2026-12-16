@@ -18,9 +18,9 @@ independent check of the power-spectrum errors.
 | Sky grid | 128 × 128 pixels over 512 cMpc (4 Mpc pixels); UV tracks pre-computed in `src/paddedAAstar_4_30_9_128_512.pth` |
 | Science sky | 21-cm brightness temperature T_b = 26.60 (1 + δ) mK (Planck 2018, z = 9, fully neutral, T_S ≫ T_CMB), δ a Gaussian field with a broken power law |
 | Cosmology | Planck 2018: h = 0.674, Ω_m = 0.315, Ω_b = 0.0492, Y_p = 0.2454 (`src/settings.py`); D_c(9) = 9401 Mpc |
-| Parameters | `pw` = [log10 A, n1, n2, log10 k_break] (power spectrum); `z` = 212 numbers, the gains g = 1 + z of 106 uncalibrated stations (station 0 is the reference, g = 1; no known stations, g = 1; stations 107–306 are off, g = 0; layout in `src/settings.py`) |
-| Calibrator | a point-like source (0.3 px Gaussian, 2.7 mK) at the beam centre with a known model |
-| Observations | `V_ref` (calibrator visibilities, 307 × 307) and `pk_obs` (P(k) of the dirty science image, 2 UV subsets × 50 k-bins) |
+| Parameters | `pw` = [log10 A, n1, n2, log10 k_break] (power spectrum); `z` = 212 numbers, one (r, θ) pair per uncalibrated station with r ~ normal(0, 0.15) and θ ~ normal(0, 0.5) [rad] (1.0 in run_11; falcon priors; run_08 used θ ~ uniform(−π, π), whose wrap-around at ±π the Gaussian estimator never learned), mapped to its gain g = (1 + r) e^{iθ} (`func.z_to_gains`; z = 0 is unit gain), for 106 uncalibrated stations (station 0 is the reference, g = 1; no known stations, g = 1; stations 107–306 are off, g = 0; layout in `src/settings.py`) |
+| Calibrator | a point-like source (0.3 px Gaussian, 2.7 × 10⁵ mK ≈ 0.03 Jy; 2.7 mK in run_01–run_11) at the beam centre with a known model |
+| Observations | `V_ref` (calibrator visibilities, 307 × 307) and `pk_cal` (P(k) of the calibrated science image, 2 UV subsets × 50 k-bins; the observation is calibrated with the exact true gains) |
 | Noise | thermal noise is implemented but **off** (`NOISE_STD = 0`); see [Thermal noise](#thermal-noise) |
 | falcon | `config.yml` is written for **falcon-sbi 0.5.x** (checked with 0.5.1); it no longer runs on 0.4.1. See [falcon version](#falcon-version) |
 | Status | Training runs go to `output/<run>/`, named by you (the notebooks and tests take the folder name, see [Typical workflows](#typical-workflows)). The [results below](#results-of-an-earlier-run) are from an earlier run at the previous truth and priors (falcon 0.4.1); a run of the current set-up (antenna layout, k_break = 0.10 Mpc⁻¹) gives the current numbers |
@@ -41,7 +41,7 @@ src/                     the simulator (falcon imports it via config.yml `paths.
   functionlistnew.py     simulation library: gains, FFT conventions, sky model, UV gridding,
                          dense (per-baseline) path, P(k) estimator. No falcon dependency
   model.py               one class per falcon graph node, wiring functionlistnew into the graph
-  embedding.py           the networks that compress V_ref and pk_obs before the estimators
+  embedding.py           the networks that compress V_ref and pk_cal before the estimators
   paddedAAstar_4_30_9_128_512.pth   UV tracks of all baselines (FFT-ordered pixel, 30 s counts)
   skalow_AAstar_layout.txt          station positions the tracks were made from
 
@@ -62,7 +62,10 @@ fisher/                  independent Fisher forecast of the pw errors (fixed, kn
 
 notebooks/               analysis
   plot_posteriors.ipynb  posterior of a run (RUN_NAME in its first cell): corner plots, gain
-                         marginals and accuracy, buffer/posterior GIFs
+                         marginals and accuracy, buffer/posterior GIFs. Works for every run: the
+                         gain format of z (square / polar_warp / r_theta / r_theta_normal, src/gain_formats.py) is
+                         read from the run's own config.yml and printed; truth comparisons only
+                         when it matches the current config.yml (data/ holds that truth)
   imageanalysis.ipynb    image reconstruction from the observed UV maps (true / no / self-cal gains)
   reference_calibrator.ipynb   how much of the calibrator each baseline sees, for several widths
   noise.ipynb            radiometer equation -> NOISE_STD for settings.py; signal vs noise in pk_obs
@@ -95,20 +98,23 @@ run — either a copy of a run folder from the original machine or a new `falcon
 z ──► gains ─────────────────────────────────────────────────► V_ref            [observed]
             └──► stacked_uv ──┐                                  (G S_ref G† + N)
                               ├──► tracked_uv ──► normed_tracked_uv ──┐
-pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x ──► obsx ──► pk_obs [observed]
-       └──► pk_df              └──► noiseimage ──────────────────────┘
+pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x ──► obsx ──► pk_obs
+       └──► pk_df              └──► noiseimage ──────────────────────┘    │
+                                                         (x, gains) ──────► x_cal ──► obsx_cal ──► pk_cal [observed]
 ```
 
 | Node | Class | What it is |
 |---|---|---|
-| gains | `GainsFromZ` | station gains: 1 for reference and known, 1 + z for the 106 uncalibrated, 0 for the 200 off |
+| gains | `GainsFromZ` | station gains: 1 for reference and known, (1 + r) e^{iθ} = `func.z_to_gains(z)` for the 106 uncalibrated, 0 for the 200 off |
 | stacked_uv | `UVTracksFromGains` | for each of the 2 UV subsets: Σ over baselines and track of t · g_i g_j* per UV pixel |
 | df / bt / image | `DensityFromPw` / `BrightnessFromDensity` / `SkyImageFromBrightness` | δ from the power spectrum, then T_b = 26.60 (1 + δ) mK |
 | uvimage | `UVSkyFromImage` | Fourier transform of the sky, phase centre at the beam centre |
 | tracked_uv / normed_tracked_uv | `TrackedUVFromSky` / `NormalisedUV` | the sampled sky, divided by the integrations per pixel |
 | noiseimage | `ThermalNoiseUV` | thermal noise, NOISE_STD / √n per pixel, Hermitian |
 | x / obsx | `VisibilitiesWithNoise` / `DirtyImageFromUV` | observed UV maps; their real dirty images [mK] |
-| pk_obs | `PkFromDirtyImage` | P(k) of each subset's dirty image — **Stage-2 data** |
+| pk_obs | `PkFromDirtyImage` | P(k) of each subset's dirty image (diagnostic; Stage-2 data in run_01–run_08) |
+| x_cal / obsx_cal | `CalibratedUV` / `DirtyImageFromUV` | x divided by the normalised UV map of the **batch-mean gains** ĝ (`func.calibrate_uv`, unsampled pixels 0), and its "corrected" image. Each sample keeps a residual g / ĝ; calibrating with its own gains would cancel them exactly |
+| pk_cal | `PkFromDirtyImage` | P(k) of each subset's corrected image — **Stage-2 data** |
 | V_ref | `ReferenceVisFromGains` | g_i S_ref[i,j] g_j* + noise — **Stage-1 data** |
 | pk_df | `PkFromDensity` | P(k) of δ (diagnostic only) |
 
@@ -137,21 +143,33 @@ default layout (stations 107–306 off) 5 671 baselines are observed — all pai
 
 | Stage | Posterior | Data | Estimator | Embedding |
 |---|---|---|---|---|
-| 1 — calibration | q(z \| V_ref) | calibrator visibilities | full-covariance Gaussian (`GaussianFullCov`) | `VRefFirstRowEmbedding`: [Re, Im] of the 106 observed reference-row baselines to the uncalibrated stations |
-| 2 — science | q(pw \| pk_obs, V_ref) | P(k) of the dirty image + V_ref | normalising flow (MAF) | `PkVRefEmbedding`: MLP(log10 pk_obs) + [log\|V\|, cos, sin] of the V_ref reference row |
+| 1 — calibration | q(z \| V_ref) | calibrator visibilities | full-covariance Gaussian (`GaussianFullCov`) | `VRefAmpPhaseEmbedding`: [\|v\|, arg v] of the 106 observed reference-row baselines v to the uncalibrated stations (V_ref only, no S_ref), affine in z, normalised with frozen constants (`data/vref_norm.npz`); MLP hidden_dim 1024 (run_09: `VRefPolarEmbedding` [\|v\|, cos arg v, sin arg v] with hidden_dim 256 left θ near the prior) |
+| 2 — science | q(pw \| pk_cal) | P(k) of the calibrated image | normalising flow (MAF) | `PkEmbedding`: MLP(log10 pk_cal normalised per bin with frozen constants, `data/pk_cal_norm.npz`), no V_ref (run_01–run_08: `PkVRefEmbedding` on pk_obs + V_ref) |
 
-Both are trained together on simulations drawn from the priors in `config.yml` (uniform; pw
-ranges in the comments there, z ∈ [−1, 1]) and then sampled at the mock observation of `data/`.
-Stage 2 sees V_ref so that it can account for the gains without being given them.
+Both are trained together on simulations drawn from the priors in `config.yml` (pw uniform,
+ranges in the comments there; z: r ~ normal(0, 0.15), θ ~ normal(0, 0.5)) and then sampled at the mock observation of `data/`.
+Stage 2 sees only the calibrated P(k): the training simulations are calibrated with one gain
+estimate per batch, ĝ = mean |g| · exp(i arg mean g) (`func.batch_gain_estimate`; ≈ the Stage-1
+posterior mean once z is drawn from it; a plain complex mean would shrink when the phases scatter),
+so the flow learns the effect of the residual calibration errors. The initial buffer
+(min_samples + validation_samples) is always drawn from the prior: ĝ ≈ the prior-median gains,
+weakly calibrated pk_cal. pk_cal keeps changing while Stage 1 learns, so pw early stopping is off
+(`early_stop_patience` = `max_epochs` = 400; run_08 stopped at epoch 71).
+`buffer.max_samples` = 8192 evicts those training samples after ~16 rounds of resimulation. The observation is calibrated with the exact true gains (perfect cancellation), so it sits at
+the zero-error edge of what the simulations contain.
 
 ### 3. The mock observation (`scripts/gen_mock_data.py`)
 
 The truth lives in `src/settings.py`: `TRUE_PW = (1.0, −0.5, −2.0, −1.0)` (pixel rms σ_δ = 0.21,
 σ_T = 5.7 mK, k_break = 0.10 Mpc⁻¹, inside the sampled k-range 0.013–0.33 Mpc⁻¹), the density-field
-seed `TRUE_FIELD_SEED = 54`, and gain perturbations z ~ N(0, 0.3²) (seed 99). The script runs the
-same graph nodes falcon trains on and writes the observed `pk_obs.npy`, `V_ref_obs.npy`, the
-intermediate products (`x_obs`, `obsx_obs`, `image`, `S_ref`, `S_obs`, `V_dense_obs`) and the truth
-(`true_*.npy`).
+seed `TRUE_FIELD_SEED = 54`, and the gain parameters z = a prior draw (seed 99; r ~ N(0, 0.15), θ ~ N(0, 0.5), not shrunk; true gains `func.z_to_gains(true_z)`). The script runs the
+same graph nodes falcon trains on and writes the observed `pk_cal_obs.npy` (x_obs calibrated with the exact true gains), `V_ref_obs.npy`, the
+intermediate products (`pk_obs`, `x_obs`, `obsx_obs`, `x_cal_obs`, `obsx_cal_obs`, `image`, `S_ref`, `S_obs`, `V_dense_obs`) and the truth
+(`true_*.npy`). It also writes the frozen input normalisation of the two embeddings,
+`vref_norm.npz` and `pk_cal_norm.npz` (per-feature mean and std of `[|v_j|, arg v_j]` and of
+log10 pk_cal over 128 prior-predictive simulations with their own seed, drawn after the
+observation): every simulation and the observation are mapped with the same `(x − mu) / sd`, so
+absolute levels such as log A and the gain amplitudes are kept.
 
 ### 4. The independent check (`fisher/`)
 
@@ -276,8 +294,9 @@ run made with falcon 0.4.1 cannot be resumed with falcon 0.5. Start a new run.
 ### Full re-run: data → Fisher → training → analysis
 
 1. **Settings** (`src/settings.py`). With noise on (`NOISE_STD`, `NOISE_UNIT`, `N_DAYS`, see
-   [Thermal noise](#thermal-noise)), also raise `CALIBRATOR_FLUX`: at 1000 h the noise on one V_ref
-   baseline is ~200 mK against a 0.02 mK calibrator signal, so Stage 1 would learn nothing (a 1 Jy
+   [Thermal noise](#thermal-noise)), check `CALIBRATOR_FLUX`: at 1000 h the noise on one V_ref
+   baseline is ~200 mK. The 2.7 mK calibrator of run_01–run_11 gave a 0.02 mK signal (Stage 1 would
+   learn nothing); the current 2.7 × 10⁵ mK gives ~2 × 10³ mK, so SNR ~10 per baseline (a 1 Jy
    calibrator is ≈ 8.9 × 10⁶ mK). The 21-cm signal is then below the noise in `pk_obs` except the
    lowest k-bin.
 2. **Mock observation, on the CPU** (seeded draws differ between CPU and GPU, so the GPU would give
@@ -360,11 +379,14 @@ Other properties of the tracks: hour angle −2 h … +2 h about transit (15°/h
 (tools21cm's default), baseline (i, j) = (r_i − r_j) / λ in `itertools.combinations` order
 (= `torch.triu_indices`), nearest-cell gridding, negative indices wrapped (FFT order).
 
-It is **0** at present. `notebooks/noise.ipynb` derives the physical value from the radiometer
-equation (Planck 2018, as everywhere): **6.9 × 10⁴ mK** (0.993 Jy) for one 30 s integration;
-with `N_DAYS = 250` (1000 h) the effective value is 4.4 × 10³ mK. At that level the 21-cm signal is far below the noise in `pk_obs` except the lowest k-bin,
-and the 2.7 mK calibrator (≈ 0.3 µJy) is far too faint: a 1 Jy calibrator is
-`CALIBRATOR_FLUX` ≈ 8.9 × 10⁶ mK. Switching the noise on therefore also needs a brighter calibrator.
+It is **on**: `NOISE_UNIT = "Jy"`, `NOISE_STD = 0.9930 · √(227 kHz / DNU_HZ)` with `DNU_HZ = 16 × 227 kHz = 3.632 MHz`, i.e. **0.24825 Jy = 1.73 × 10⁴ mK** per 30 s visibility (Giri et al. 2018 eq. 4, 1 polarisation, SKAO AA* station A/T, 30 s), and `N_DAYS = 250` (1000 h); `notebooks/noiseclaude.ipynb` section 2b. It was 0 up to run_11; runs before the Δν change used Δν = 227 kHz (0.9930 Jy; their data/ is kept in `data_dnu227kHz/`). `notebooks/noise.ipynb` derives the 227 kHz value from the radiometer
+equation (Planck 2018, as everywhere): 6.9 × 10⁴ mK (0.993 Jy) for one 30 s integration; at
+3.632 MHz this is **1.73 × 10⁴ mK**, and with `N_DAYS = 250` (1000 h) the effective value is
+**1.09 × 10³ mK** (`model.NOISE_STD`). In the mock observation the 21-cm power of subset 0 is
+comparable to or above the noise power up to k ≈ 0.16 Mpc⁻¹, while subset 1 is noise-dominated except
+the lowest k-bin; summed over all bins and both subsets the signal is detected at SNR ≈ 9.
+The 2.7 mK calibrator of run_01–run_11 (≈ 0.3 µJy) is far too faint: a 1 Jy calibrator is
+`CALIBRATOR_FLUX` ≈ 8.9 × 10⁶ mK. The calibrator is therefore now 2.7 × 10⁵ mK (≈ 0.03 Jy).
 
 ## Devices (CPU / GPU)
 
@@ -435,7 +457,9 @@ Nothing in the project is written by the tests (scripts and notebooks run with t
   per k-bin for the mock observation); the bias is degenerate with the P(k) shape, and Stage 2 sees
   `V_ref` so that it can undo it.
 * **2D, single channel.** The sky is one 2D slice (one 227 kHz channel at 4 Mpc depth); a real
-  power-spectrum measurement averages many channels.
+  power-spectrum measurement averages many channels. The thermal noise is for a 3.632 MHz channel
+  (16 × 227 kHz, ~64 Mpc deep), but the signal is still that of a single 4 Mpc slice; averaging
+  64 Mpc along the line of sight would lower the 21-cm fluctuations, so the signal-to-noise is optimistic.
 * **Fisher forecast with noise.** `fisher_forecast.py` adds the same thermal noise as the SBI
   pipeline; the `both_analytic` covariance derivative assumes cosmic variance only (and is
   identically zero in log space), so use `FISHER = "both_numeric"` when the noise matters.

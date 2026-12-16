@@ -1,10 +1,11 @@
 """
 One mock observation → dirty images with the TRUE gains (uncalibrated) and with UNIT gains
-(calibrated), written to data/test/. Nothing in data/*.npy is touched.
+(calibrated), and the corrected image (true-gain data calibrated with slightly wrong gains, as in
+the training simulations of stage 2), written to data/test/. Nothing in data/*.npy is touched.
 
 Same truth (src/settings.py) and same simulator nodes (src/model.py) as scripts/gen_mock_data.py:
 the true science sky is observed along the AA* baseline tracks with the antenna layout of
-settings.py (reference 0 g = 1, uncalibrated 1-106 g = 1 + z, off 107-306 g = 0).
+settings.py (reference 0 g = 1, uncalibrated 1-106 g = (1 + r) e^{iθ} = func.z_to_gains(z), off 107-306 g = 0).
 Both branches get the same thermal-noise realisation (NOISE_STD from settings.py; 0 → noise-free),
 so the two dirty images differ only in the gains.
 
@@ -16,7 +17,7 @@ panels with their true gain product g_i g_j*, and the antennas' gains are listed
 Writes to data/test/:
   image.npy               (H, W)          true science sky [mK]
   true_delta.npy          (1, H, W)       density contrast
-  true_z.npy              (1, 2 N_UNCAL)  gain perturbations
+  true_z.npy              (1, 2 N_UNCAL)  gain parameters z = (r, θ) per antenna (gains = func.z_to_gains(z))
   gains.npy               (NANT,) complex true complex gain per antenna
   uv_count.npy            (2, H, W)       30 s integrations per UV pixel per subset (the tracks, FFT order)
   x_uncal.npy             (2, H, W) cplx  normalised UV maps, true gains (+ noise)
@@ -25,7 +26,11 @@ Writes to data/test/:
   dirty_cal.npy           (2, H, W)       dirty CALIBRATED image per subset [mK]
   pk_uncal.npy            (2, n_bins)     P(k) of dirty_uncal                  [mK² Mpc²]
   pk_cal.npy              (2, n_bins)     P(k) of dirty_cal                    [mK² Mpc²]
-  true_z_B, gains_B, dirty_uncal_B, pk_uncal_B .npy   the same for gain set B: z ~ U(-1, 1) (the prior)
+  dirty_corr.npy          (2, H, W)       CORRECTED image: x_uncal calibrated (func.calibrate_uv, as the
+                                          x_cal node) with ĝ = gains A × a typical stage-1 error
+                                          (CORR_ERR); what a training simulation looks like
+  pk_corr.npy             (2, n_bins)     P(k) of dirty_corr                   [mK² Mpc²]
+  true_z_B, gains_B, dirty_uncal_B, pk_uncal_B .npy   the same for gain set B: another draw of z from the prior
   pk_true.npy             (n_bins,)       P(k) of the true sky image (all modes)
   pk_analytic.npy         (n_bins,)       T0² P_δ(k), the broken power law of TRUE_PW
   k.npy                   (n_bins,)       k-bin centres [Mpc^-1]
@@ -60,10 +65,16 @@ OUT.mkdir(parents=True, exist_ok=True)
 GAUSS_PEAK     = 10.0    # [mK]
 GAUSS_SIGMA_PX = 10.0    # [px] = 40 Mpc: broad, its UV extent N/(2πσ) ≈ 2 px (shortest baselines only)
 
-# Second set of true gains (B): z drawn from the config.yml prior, U(-1, 1) per Re / Im, so
-# g = (1 + z_r) + i z_i. (Set A is the settings.py truth, N(0, TRUE_Z_SCALE²), seed TRUE_Z_SEED.)
-TRUE_Z_SEED_B  = 7
-Z_PRIOR_B      = (-1.0, 1.0)
+# Second set of true gains (B): another draw from the config.yml prior (settings.sample_z_prior:
+# r ~ normal(0, GAIN_R_STD), θ ~ normal(0, GAIN_TH_STD), g = (1 + r) e^{iθ}, func.z_to_gains), like set A
+# (the settings.py truth: a prior draw with seed TRUE_Z_SEED).
+TRUE_Z_SEED_B  = 8
+
+# Corrected image: calibrate the gains-A observation with ĝ = gains A perturbed by a typical
+# stage-1 posterior error (σ of r, σ of θ [deg]), drawn with CORR_SEED. Calibrating with the exact
+# gains instead cancels them (checked below) and gives the unit-gain image.
+CORR_ERR  = (0.03, 3.0)
+CORR_SEED = 11
 
 # Baselines drawn on the UV panels (must lie in that subset, both antennas on)
 # Chosen for long tracks (11-19 px) and no shared antennas, so each antenna maps to one coloured track.
@@ -79,9 +90,8 @@ def to_numpy(x):
 # Truth — identical to scripts/gen_mock_data.py
 # ---------------------------------------------------------------------------
 true_z  = settings.true_z(model.N_UNCAL)                                     # (1, 2 N_UNCAL)  set A
-lo, hi   = Z_PRIOR_B
-true_z_B = lo + (hi - lo) * torch.rand(1, 2 * model.N_UNCAL,
-                                       generator=torch.Generator().manual_seed(TRUE_Z_SEED_B))   # set B
+true_z_B = settings.sample_z_prior(model.N_UNCAL, 1,
+                                   generator=torch.Generator().manual_seed(TRUE_Z_SEED_B))   # set B
 true_pw = np.array([settings.TRUE_PW])
 pw      = torch.tensor(true_pw, dtype=torch.float32, device=model.device)
 delta   = to_numpy(model.density_sim.sample_field(*func.pw_to_params(pw),
@@ -118,6 +128,19 @@ normed_u, x_uncal, dirty_uncal, pk_uncal = observe(true_gains, uvimage)
 normed_c, x_cal,   dirty_cal,   pk_cal   = observe(unit_gains, uvimage)
 true_gains_B = model.GainsFromZ().simulate_batch(1, to_numpy(true_z_B))
 _, _, dirty_uncal_B, pk_uncal_B = observe(true_gains_B, uvimage)
+
+
+def correct(x, g_hat):
+    """Calibrate a normalised UV map with gains g_hat (as the x_cal node) → x_cal, image, P(k)."""
+    x_c = model.CalibratedUV(fixed_gains=g_hat).simulate_batch(1, x, g_hat)
+    img = model.DirtyImageFromUV().simulate_batch(1, x_c)
+    return x_c, img, model.PkFromDirtyImage().simulate_batch(1, img)
+
+
+z_hat = to_numpy(true_z) + np.tile([CORR_ERR[0], np.radians(CORR_ERR[1])], model.N_UNCAL) \
+    * np.random.default_rng(CORR_SEED).standard_normal(to_numpy(true_z).shape)
+g_hat_A = model.GainsFromZ().simulate_batch(1, z_hat)
+_, dirty_corr, pk_corr = correct(x_uncal, g_hat_A)
 
 uv_count = to_numpy(model.UV_COUNT)[0]                                       # (2, H, W)
 sampled  = uv_count > 0
@@ -176,6 +199,11 @@ hl_ants = sorted({a for i, j, _ in highlights for a in (i, j)})
 err = np.abs(normed_c[0] - uvimage[0][None] * sampled).max()
 print(f"[{'PASS' if err < 1e-4 else 'FAIL'}] unit gains: UV map = uvimage on sampled px, 0 elsewhere  "
       f"(max err {err:.2e})")
+if settings.NOISE_STD == 0:
+    x_exact, _, _ = correct(x_uncal, true_gains)
+    err = np.abs(x_exact[0] - x_cal[0]).max() / np.abs(x_cal).max()
+    print(f"[{'PASS' if err < 1e-5 else 'FAIL'}] calibrating gains A with the exact gains = unit-gain UV map "
+          f"(gains cancel; max rel err {err:.1e})")
 r = np.nanmedian(pk_true / np.where(pk_analytic > 0, pk_analytic, np.nan))
 print(f"[{'PASS' if abs(r - 1) < 0.2 else 'FAIL'}] P(k) true sky / T0² P_δ analytic, median over bins = {r:.3f}  "
       f"(one realisation; T0 = {T0:.2f} mK)")
@@ -203,6 +231,8 @@ outputs = {
     "dirty_cal":           dirty_cal[0],
     "pk_uncal":            pk_uncal[0],
     "pk_cal":              pk_cal[0],
+    "dirty_corr":          dirty_corr[0],
+    "pk_corr":             pk_corr[0],
     "true_z_B":            to_numpy(true_z_B),
     "gains_B":             g_B,
     "dirty_uncal_B":       dirty_uncal_B[0],
@@ -269,19 +299,19 @@ def polar(c):
     return f"{abs(c):.2f}∠{np.degrees(np.angle(c)):+.0f}°"
 
 
-def make_figure(image, dirty_cal, dirty_uncal, dirty_uncal_B, pk_true, pk_cal, pk_uncal, pk_uncal_B,
-                pk_analytic, pk_label, sky_title, fname, k_break=None):
+def make_figure(image, dirty_cal, dirty_uncal, dirty_uncal_B, dirty_corr, pk_true, pk_cal, pk_uncal,
+                pk_uncal_B, pk_corr, pk_analytic, pk_label, sky_title, fname, k_break=None):
     """The overview figure for one true sky (everything else — tracks, gains — is shared)."""
     sky0 = image[0] - image[0].mean()
     show = lambda pk: to_numpy(func.drop_roundoff_bins(torch.tensor(pk)))   # hide FFT round-off bins
-    fig = plt.figure(figsize=(42, 15), constrained_layout=True)
-    gs  = fig.add_gridspec(3, 8, height_ratios=[1, 1, 0.9])
-    # one colour scale for all sky / dirty images, one for all differences (both subsets)
-    n_img  = sym(sky0, dirty_cal[0], dirty_uncal[0], dirty_uncal_B[0])
-    n_diff = sym(dirty_uncal[0] - dirty_cal[0], dirty_uncal_B[0] - dirty_cal[0])
+    fig = plt.figure(figsize=(47, 15), constrained_layout=True)
+    gs  = fig.add_gridspec(3, 9, height_ratios=[1, 1, 0.9])
+    # every image has its own symmetric colour scale (±max|·|): the uncalibrated images can be much
+    # fainter than the calibrated ones (random gain phases cancel in dense UV cells), so compare
+    # amplitudes by the colour bars and the rms in the titles, not by the colours
     for s in range(2):
-        a = [fig.add_subplot(gs[s, c]) for c in range(8)]
-        panel(fig, a[0], sky0, f"true sky − mean  (rms {sky0.std():.2f} mK)", "Tb [mK]", n_img)
+        a = [fig.add_subplot(gs[s, c]) for c in range(9)]
+        panel(fig, a[0], sky0, f"true sky − mean  (rms {sky0.std():.2f} mK)", "Tb [mK]", sym(sky0))
         # UV tracks: coverage in greys, highlighted baselines on top
         panel(fig, a[1], np.fft.fftshift(np.where(sampled[s], uv_count[s], np.nan)),
               f"UV tracks, subset {s}  ({sampled[s].mean():.1%} of px)", "30 s integrations / px",
@@ -298,21 +328,26 @@ def make_figure(image, dirty_cal, dirty_uncal, dirty_uncal_B, pk_true, pk_cal, p
         a[1].legend(loc="lower left", fontsize=7, title="gᵢgⱼ* on solid (u,v); conj on dashed (−u,−v)",
                     title_fontsize=7, facecolor="#fcfcfb", framealpha=0.85, frameon=True)
         panel(fig, a[2], dirty_cal[0, s], f"dirty CALIBRATED (g = 1), subset {s}  (rms {dirty_cal[0, s].std():.2f})",
-              "Tb [mK]", n_img)
+              "Tb [mK]", sym(dirty_cal[0, s]))
         panel(fig, a[3], dirty_uncal[0, s], f"dirty UNCALIBRATED, gains A, subset {s}  (rms {dirty_uncal[0, s].std():.2f})",
-              "Tb [mK]", n_img)
+              "Tb [mK]", sym(dirty_uncal[0, s]))
         panel(fig, a[4], dirty_uncal_B[0, s], f"dirty UNCALIBRATED, gains B, subset {s}  (rms {dirty_uncal_B[0, s].std():.2f})",
-              "Tb [mK]", n_img)
+              "Tb [mK]", sym(dirty_uncal_B[0, s]))
+        panel(fig, a[5], dirty_corr[0, s],
+              f"CORRECTED A (ĝ = g·err, σr {CORR_ERR[0]:g}, σθ {CORR_ERR[1]:g}°), subset {s}  "
+              f"(rms {dirty_corr[0, s].std():.2f})", "Tb [mK]", sym(dirty_corr[0, s]))
         diff, diff_B = dirty_uncal[0, s] - dirty_cal[0, s], dirty_uncal_B[0, s] - dirty_cal[0, s]
-        panel(fig, a[5], diff, f"uncalibrated A − calibrated, subset {s}", "Tb [mK]", n_diff)
-        panel(fig, a[6], diff_B, f"uncalibrated B − calibrated, subset {s}", "Tb [mK]", n_diff)
+        panel(fig, a[6], diff, f"uncalibrated A − calibrated, subset {s}", "Tb [mK]", sym(diff))
+        panel(fig, a[7], diff_B, f"uncalibrated B − calibrated, subset {s}", "Tb [mK]", sym(diff_B))
         # P(k) of this subset
-        p = a[7]
+        p = a[8]
         p.loglog(k_centers, pk_analytic, "-", color=INK2, lw=2, label=pk_label)
         p.loglog(k_centers, pk_true, "o", color=AQUA, ms=4, label="true sky (all modes)")
         p.loglog(k_centers, show(pk_cal[0, s]), "s-", color=BLUE, ms=3.5, lw=1, label="dirty calibrated (g = 1)")
         p.loglog(k_centers, show(pk_uncal[0, s]), "^-", color=ORANGE, ms=4, lw=1, label="dirty uncalibrated, gains A")
         p.loglog(k_centers, show(pk_uncal_B[0, s]), "D-", color=PLUM, ms=3.5, lw=1, label="dirty uncalibrated, gains B")
+        p.loglog(k_centers, show(pk_corr[0, s]), "v-", color=INK, ms=3.5, lw=1,
+                 label=f"corrected A (ĝ ≈ g: σr {CORR_ERR[0]:g}, σθ {CORR_ERR[1]:g}°)")
         if k_break is not None:
             p.axvline(k_break, color=INK2, lw=1, ls=":")
             p.text(k_break * 1.05, np.nanmax(pk_analytic) * 0.3, "k_break", color=INK2, fontsize=8)
@@ -345,9 +380,9 @@ def make_figure(image, dirty_cal, dirty_uncal, dirty_uncal_B, pk_true, pk_cal, p
             cell.set_text_props(weight="bold", color=INK)
         else:
             cell.set_text_props(color=cols_[r_ - 1], weight="bold" if c_ in (0, 2, 5) else "normal")
-    at.set_title(f"True gains g = (1 + z_r) + i z_i of the antennas whose baselines are drawn above;  "
-                 f"A: z ~ N(0, {settings.TRUE_Z_SCALE}²) seed {settings.TRUE_Z_SEED},  "
-                 f"B: z ~ U({Z_PRIOR_B[0]:g}, {Z_PRIOR_B[1]:g}) (prior) seed {TRUE_Z_SEED_B};  baseline i–j carries gᵢgⱼ*",
+    at.set_title(f"True gains g = (1 + r) e^(iθ), r ~ N(0, {settings.GAIN_R_STD:g}²), θ ~ U(-π, π), of the antennas "
+                 f"whose baselines are drawn above;  A: prior draw seed "
+                 f"{settings.TRUE_Z_SEED},  B: prior draw seed {TRUE_Z_SEED_B};  baseline i–j carries gᵢgⱼ*",
                  loc="left")
 
     # ---- row 2: all uncalibrated gains, highlighted ones coloured ----
@@ -375,11 +410,13 @@ def make_figure(image, dirty_cal, dirty_uncal, dirty_uncal_B, pk_true, pk_cal, p
     print(f"Saved test/{fname}   rms [mK]: true sky − mean {sky0.std():.3f};  "
           f"dirty cal {dirty_cal[0, 0].std():.3f}, {dirty_cal[0, 1].std():.3f};  "
           f"dirty uncal A {dirty_uncal[0, 0].std():.3f}, {dirty_uncal[0, 1].std():.3f};  "
-          f"dirty uncal B {dirty_uncal_B[0, 0].std():.3f}, {dirty_uncal_B[0, 1].std():.3f}")
+          f"dirty uncal B {dirty_uncal_B[0, 0].std():.3f}, {dirty_uncal_B[0, 1].std():.3f};  "
+          f"corrected A {dirty_corr[0, 0].std():.3f}, {dirty_corr[0, 1].std():.3f}")
 
 
 print()
-make_figure(image, dirty_cal, dirty_uncal, dirty_uncal_B, pk_true, pk_cal, pk_uncal, pk_uncal_B, pk_analytic,
+make_figure(image, dirty_cal, dirty_uncal, dirty_uncal_B, dirty_corr, pk_true, pk_cal, pk_uncal, pk_uncal_B,
+            pk_corr, pk_analytic,
             "analytic T0² P_δ(k)  (TRUE_PW)", f"21-cm field, TRUE_PW = {settings.TRUE_PW}",
             "dirty_images.png", k_break=10 ** settings.TRUE_PW[3])
 
@@ -388,15 +425,16 @@ make_figure(image, dirty_cal, dirty_uncal, dirty_uncal_B, pk_true, pk_cal, pk_un
 # ---------------------------------------------------------------------------
 image_g   = to_numpy(GAUSS_PEAK * func.gaussian_2d(size=N, sigma=GAUSS_SIGMA_PX, device=model.device))[None]
 uvimage_g = model.UVSkyFromImage().simulate_batch(1, image_g)
-_, _, dirty_uncal_g, pk_uncal_g = observe(true_gains, uvimage_g)
+_, x_uncal_g, dirty_uncal_g, pk_uncal_g = observe(true_gains, uvimage_g)
+_, dirty_corr_g, pk_corr_g = correct(x_uncal_g, g_hat_A)
 _, _, dirty_uncal_gB, pk_uncal_gB = observe(true_gains_B, uvimage_g)
 _, _, dirty_cal_g,   pk_cal_g   = observe(unit_gains, uvimage_g)
 pk_true_g = to_numpy(model.pk_measurer(torch.tensor(image_g, device=model.device))[1][0])
 # P(k) = |rfft2(img − mean, ortho)|² dx²;  Σ pixels = 2π σ² A  →  (2π σ² A / N)² exp(−k² σ²) dx²
 dx, s_mpc = L / N, GAUSS_SIGMA_PX * L / N
 pk_analytic_g = (2 * np.pi * GAUSS_SIGMA_PX ** 2 * GAUSS_PEAK / N) ** 2 * np.exp(-(k_centers * s_mpc) ** 2) * dx ** 2
-make_figure(image_g, dirty_cal_g, dirty_uncal_g, dirty_uncal_gB, pk_true_g, pk_cal_g, pk_uncal_g, pk_uncal_gB,
-            pk_analytic_g,
+make_figure(image_g, dirty_cal_g, dirty_uncal_g, dirty_uncal_gB, dirty_corr_g, pk_true_g, pk_cal_g, pk_uncal_g,
+            pk_uncal_gB, pk_corr_g, pk_analytic_g,
             "analytic (2πσ²A/N)² e^(−k²σ²) dx²",
             f"Gaussian blob, peak {GAUSS_PEAK:g} mK, σ = {GAUSS_SIGMA_PX:g} px ({s_mpc:g} Mpc), beam centre",
             "dirty_images_gauss.png")

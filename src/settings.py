@@ -52,7 +52,8 @@ HELIUM_Y = 0.2454       # primordial helium mass fraction Y_p
 # Antenna layout: indices of each antenna type. Together they must cover 0 .. n_ant-1 exactly once.
 #   reference     g = 1 + 0j
 #   known         g = 1 + 0j
-#   uncalibrated  g = (1 + Re z) + Im z j, z in UNCAL_ANT order → z has 2 * len(UNCAL_ANT) parameters
+#   uncalibrated  g = (1 + r) e^{iθ}, one (r, θ) pair of z per antenna (UNCAL_ANT order;
+#                 functionlistnew.z_to_gains) → z has 2 * len(UNCAL_ANT) parameters
 #   off           g = 0        (switched off: their baselines carry no signal and no integrations)
 # Default for AA* (307 antennas): reference 0, uncalibrated 1-106, off 107-306, none known → 212.
 # Changing the layout: the z prior list in config.yml must have 2 * len(UNCAL_ANT) entries
@@ -61,6 +62,18 @@ REF_ANT   = np.array([0])
 KNOWN_ANT = np.array([], dtype=int)
 UNCAL_ANT = np.arange(1, 107)
 OFF_ANT   = np.arange(107, 307)
+
+# Gain prior of the uncalibrated antennas: g = (1 + r) e^{iθ}, z interleaved (r_0, θ_0, r_1, θ_1, ...)
+# with r ~ normal(0, GAIN_R_STD) and θ ~ normal(0, GAIN_TH_STD) (falcon priors in config.yml).
+# The true z is one draw from this prior (seed TRUE_Z_SEED; up to now 0.9 × that draw).
+# GAIN_R_STD = 0.15: 1 + r < 0 is a 6.7σ event (never happens in practice).
+# GAIN_TH_STD = 0.5 rad (29°; run_01-run_10 and now): |θ| > π is a 6.3σ event (~3e-10 per phase),
+# so θ and θ - 2π (the same data) practically never meet. run_11 used 1.0 rad (3.1σ: ~16 % of prior
+# draws had one of the 106 phases beyond ±π). The true phases reach max |θ| = 1.36 rad. run_08 used
+# θ ~ uniform(-π, π): falcon's Gaussian estimator could not represent the posterior wrapping around
+# at ±π and never learned the phases.
+GAIN_R_STD    = 0.15
+GAIN_TH_STD   = 0.5
 
 # ---------------------------------------------------------------------------
 # Thermal noise
@@ -72,13 +85,23 @@ OFF_ANT   = np.arange(107, 307)
 #            "Jy": a physical visibility noise (e.g. from the radiometer equation); src/model.py
 #                  converts it once with functionlistnew.jansky_to_mK(..., "uv") and the
 #                  simulator adds it in mK, like everything else.
-NOISE_STD  = 0.0
-NOISE_UNIT = "mK"
+# Value: Giri et al. 2018 eq. 4 with 1 polarisation (no eta_S), sigma_c = SEFD / sqrt(dnu dtau), the SKAO
+# AA* station A_eff/T_sys = 1.066 m^2/K at 142.04 MHz (SKAO-TEL-0000818 Rev 02 Table 5, SEFD = 2591 Jy),
+# dnu = 227.0 kHz (one 4 Mpc slice, Giri eq. 3), dtau = 30 s: 0.9930 Jy = 6.913e4 mK complex std
+# (Re, Im 0.7022 Jy each). With dnu = 10 MHz it would be 0.1496 Jy. notebooks/noiseclaude.ipynb section 2b.
+# The noise uses a channel DNU_HZ = 16 x 227 kHz = 3.632 MHz wide: sigma ∝ 1/sqrt(dnu), so 0.9930 / 4
+# = 0.24825 Jy = 1.728e4 mK complex std (Re, Im 0.1755 Jy each). The sky is still ONE 4 Mpc slice,
+# while 3.632 MHz spans ~64 Mpc along the line of sight (which would lower the 21-cm fluctuations),
+# so with this noise the signal-to-noise is optimistic.
+DNU_SLICE_HZ = 227.0e3                 # one 4 Mpc slice: the dnu the 0.9930 Jy above was computed for
+DNU_HZ       = 16 * DNU_SLICE_HZ       # channel width of the noise: 3.632 MHz
+NOISE_STD    = 0.9930 * (DNU_SLICE_HZ / DNU_HZ) ** 0.5   # [Jy] = 0.24825
+NOISE_UNIT   = "Jy"
 # Observing time: the 4 h track (PADDED_PATH) is observed on N_DAYS days with the same UV coverage
 # (it repeats every sidereal day), so every baseline / UV pixel has N_DAYS times the integrations
 # and src/model.py divides the noise by sqrt(N_DAYS). The signal and the gains are the same every day.
 #   e.g. N_DAYS = 250  →  T_OBS_H = 1000 h  →  noise / sqrt(250)
-N_DAYS  = 1
+N_DAYS  = 25000                        # 1000 h
 T_OBS_H = N_DAYS * TOTAL_TIME_H      # total observing time [h] (derived)
 
 # ---------------------------------------------------------------------------
@@ -87,7 +110,9 @@ T_OBS_H = N_DAYS * TOTAL_TIME_H      # total observing time [h] (derived)
 # Reference calibrator (Stage 1): a Gaussian of CALIBRATOR_SIGMA px and peak CALIBRATOR_FLUX
 # at the beam / phase centre, pixel (N_PIX // 2, N_PIX // 2). Narrow and on the phase centre
 # → the same S_ref ≈ CALIBRATOR_FLUX / N_PIX on every observed baseline.
-CALIBRATOR_FLUX  = 2.7   # [mK]
+# 2.7e5 mK (≈ 0.03 Jy; 1 Jy ≈ 8.9e6 mK): |S_ref| ≈ 2.14e3 mK per observed baseline.
+# run_01-run_11 used 2.7 mK (|S_ref| ≈ 0.0214 mK; their data/ is kept in data_cal2p7mK/).
+CALIBRATOR_FLUX  = 2.7e5   # [mK]
 CALIBRATOR_SIGMA = 0.3   # [px]
 
 # Science sky (Stage 2): 21-cm brightness temperature + this times the calibrator-shaped
@@ -97,8 +122,7 @@ SCIENCE_FOREGROUND_FLUX = 0.0   # [mK]
 # ---------------------------------------------------------------------------
 # Truth for the mock observation (scripts/gen_mock_data.py and the Fisher forecast)
 # ---------------------------------------------------------------------------
-TRUE_Z_SEED  = 99       # true gain perturbations: N(0, TRUE_Z_SCALE^2) per Re / Im
-TRUE_Z_SCALE = 0.3
+TRUE_Z_SEED  = 99       # true z: a prior draw → true gains z_to_gains(true_z)
 # Broken power law [log10(A), n1, n2, log10(k_break)]:
 #   P(k) = A (k / k_break)^n1  (k <= k_break),  A (k / k_break)^n2  (k > k_break)
 # k_break = 0.10 Mpc^-1. With the default antenna layout (antennas 0-106 on) the k-bins with
@@ -110,27 +134,60 @@ TRUE_FIELD_SEED = 54    # seed of the true density-field realisation
 PW_NAMES        = ("log10_A", "n1", "n2", "log10_k_break")
 
 
+def sample_z_prior(n_uncal_ant: int, n: int = 1, generator=None):
+    """
+    n draws (n, 2 * n_uncal_ant) float32 from the z prior of config.yml: interleaved
+    (r_k, θ_k) with r ~ normal(0, GAIN_R_STD), θ ~ normal(0, GAIN_TH_STD). `generator` is an optional
+    torch.Generator (the global torch RNG otherwise).
+    """
+    import torch
+    r = GAIN_R_STD * torch.randn(n, n_uncal_ant, generator=generator)
+    th = GAIN_TH_STD * torch.randn(n, n_uncal_ant, generator=generator)
+    return torch.stack([r, th], dim=-1).reshape(n, 2 * n_uncal_ant)
+
+
 def true_z(n_uncal_ant: int):
     """
-    True gain perturbations (1, 2 * n_uncal_ant), float32 tensor on the CPU.
+    True z (1, 2 * n_uncal_ant), float32 tensor on the CPU: one draw from the prior
+    (sample_z_prior), not shrunk; test_gain_prior checks 1 + r > 0 and -π < θ < π.
+    The true gains are functionlistnew.z_to_gains(true_z) = (1 + r) e^{iθ}.
 
-    Drawn from a private generator, so the global torch RNG is left untouched; identical to
-    `torch.manual_seed(TRUE_Z_SEED); torch.randn(1, 2 * n_uncal_ant) * TRUE_Z_SCALE`.
+    Drawn from a private generator (seed TRUE_Z_SEED), so the global torch RNG is left untouched.
     The draw depends on its length: changing the antenna layout gives different true gains for every
     antenna, not a truncation of the previous ones.
     """
     import torch
     gen = torch.Generator().manual_seed(TRUE_Z_SEED)
-    return torch.randn(1, 2 * n_uncal_ant, generator=gen) * TRUE_Z_SCALE
+    return sample_z_prior(n_uncal_ant, 1, generator=gen)
 
 
 def check_truth_inside_priors(z_values) -> None:
-    """Assert that TRUE_PW and the true z lie inside the uniform priors of config.yml."""
+    """
+    Assert that TRUE_PW and the true z lie inside the priors of config.yml.
+
+    'uniform' priors: lo <= value <= hi. 'normal' priors are unbounded: the value must only be
+    finite. The z priors must alternate ['normal', 0, GAIN_R_STD] (r) and ['normal', 0, GAIN_TH_STD] (θ),
+    as functionlistnew.z_to_gains and sample_z_prior assume.
+    """
+    import math
     import yaml
     graph = yaml.safe_load(CONFIG_PATH.read_text())["graph"]
     for node, values in (("pw", list(TRUE_PW)), ("z", list(z_values))):
         priors = graph[node]["simulator"]["priors"]
         assert len(priors) == len(values), \
             f"{node}: config.yml has {len(priors)} priors, the true value has {len(values)}"
-        for k, ((_, lo, hi), v) in enumerate(zip(priors, values)):
-            assert lo <= v <= hi, f"true {node}[{k}] = {v:.4f} outside config.yml prior [{lo}, {hi}]"
+        for k, ((kind, *par), v) in enumerate(zip(priors, values)):
+            if kind == "uniform":
+                lo, hi = par
+                assert lo <= v <= hi, f"true {node}[{k}] = {v:.4f} outside config.yml prior [{lo}, {hi}]"
+            elif kind == "normal":
+                assert math.isfinite(v), f"true {node}[{k}] = {v} is not finite"
+            else:
+                raise AssertionError(f"{node}[{k}]: unsupported prior {kind!r} in config.yml")
+    zp = graph["z"]["simulator"]["priors"]
+    ok_r = all(p[0] == "normal" and float(p[1]) == 0.0 and math.isclose(float(p[2]), GAIN_R_STD)
+               for p in zp[0::2])
+    ok_t = all(p[0] == "normal" and float(p[1]) == 0.0 and math.isclose(float(p[2]), GAIN_TH_STD)
+               for p in zp[1::2])
+    assert ok_r and ok_t, ("z priors must alternate ['normal', 0.0, GAIN_R_STD] (r) and "
+                           "['normal', 0.0, GAIN_TH_STD] (θ): functionlistnew.z_to_gains assumes (r, θ) pairs")

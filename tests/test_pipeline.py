@@ -65,6 +65,10 @@ def true_gains_np():
     return model.GainsFromZ().simulate_batch(1, to_np(settings.true_z(model.N_UNCAL)))
 
 
+def true_gains_tensor():
+    return torch.as_tensor(true_gains_np())
+
+
 # ===========================================================================
 
 class TestConfig(unittest.TestCase):
@@ -104,9 +108,22 @@ class TestConfig(unittest.TestCase):
         settings.check_truth_inside_priors(settings.true_z(model.N_UNCAL)[0].tolist())
 
     def test_true_z_is_historical_draw(self):
+        # a prior draw (r ~ N(0, 0.15), θ ~ N(0, 0.5)) from seed 99, not shrunk, written out independently
         g = torch.Generator().manual_seed(99)
-        expected = torch.randn(1, 2 * model.N_UNCAL, generator=g) * 0.3
-        self.assertTrue(torch.equal(settings.true_z(model.N_UNCAL), expected))
+        n = model.N_UNCAL
+        r = 0.15 * torch.randn(1, n, generator=g)
+        th = 0.5 * torch.randn(1, n, generator=g)
+        expected = torch.stack([r, th], -1).reshape(1, 2 * n)
+        torch.testing.assert_close(settings.true_z(n), expected)
+        self.assertEqual((settings.GAIN_R_STD, settings.GAIN_TH_STD), (0.15, 0.5))
+
+    def test_true_gains_are_one_plus_r(self):
+        z = settings.true_z(model.N_UNCAL).double()
+        g = func.gains_to_complex(true_gains_tensor().double())[0, settings.UNCAL_ANT]
+        torch.testing.assert_close(g.abs(), 1 + z[0, 0::2])
+        torch.testing.assert_close(g.angle(), z[0, 1::2])
+        self.assertTrue(bool((g.abs() > 0).all()))
+        self.assertLess(float(z[0, 1::2].abs().max()), np.pi)              # no wrap-around
 
     def test_model_uses_settings(self):
         self.assertEqual(model.config.shape, settings.N_PIX)
@@ -265,6 +282,66 @@ class TestUVPath(unittest.TestCase):
         self.assertGreater(np.nanmax(ratio), 0.99)        # fully sampled bins exist
 
 
+class TestCalibration(unittest.TestCase):
+    """x_cal = x / (uv map of ĝ / integrations): ĝ = batch estimate (CalibratedUV) or fixed gains."""
+    @classmethod
+    def setUpClass(cls):
+        torch.manual_seed(2)
+        pw = np.tile(np.array([settings.TRUE_PW], np.float32), (3, 1))
+        df = model.DensityFromPw().simulate_batch(3, pw)
+        image = model.SkyImageFromBrightness().simulate_batch(3, model.BrightnessFromDensity().simulate_batch(3, df))
+        cls.uvimage = model.UVSkyFromImage().simulate_batch(3, image)
+        cls.sampled = to_np(model.UV_COUNT)[0] > 0
+        z = np.repeat(to_np(settings.true_z(model.N_UNCAL)), 3, 0)
+        z += np.tile([0.05, 0.1], model.N_UNCAL) * np.random.default_rng(0).standard_normal(z.shape)
+        cls.gains = model.GainsFromZ().simulate_batch(3, z)                      # 3 different gain sets
+        tracked = model.TrackedUVFromSky().simulate_batch(3, cls.uvimage, model.UVTracksFromGains().simulate_batch(3, cls.gains))
+        cls.x = model.NormalisedUV().simulate_batch(3, tracked)
+
+    def test_own_gains_cancel_exactly(self):
+        for b in range(3):
+            xc = model.CalibratedUV(fixed_gains=self.gains[b]).simulate_batch(1, self.x[b:b + 1], self.gains[b:b + 1])
+            expected = self.uvimage[b, None] * self.sampled
+            self.assertTrue(np.isfinite(xc).all())
+            self.assertLess(np.abs(xc[0] - expected).max() / np.abs(self.uvimage[b]).max(), 1e-5)
+            self.assertTrue((xc[0][~self.sampled] == 0).all())                # unsampled pixels → 0
+
+    def test_batch_estimate_gains(self):
+        xc = model.CalibratedUV().simulate_batch(3, self.x, self.gains)
+        g = func.gains_to_complex(torch.as_tensor(self.gains).double())
+        g_hat = g.abs().mean(0) * torch.exp(1j * g.mean(0).angle())         # mean |g| × circular-mean phase
+        ref = model.CalibratedUV(fixed_gains=torch.view_as_real(g_hat).reshape(-1).numpy()).simulate_batch(
+            3, self.x, self.gains)
+        np.testing.assert_allclose(xc, ref, rtol=1e-5, atol=1e-7)
+        self.assertTrue(np.isfinite(xc).all())
+        # the batch estimate is not any sample's own gains: no exact cancellation
+        expected = self.uvimage[:, None] * self.sampled[None]
+        self.assertGreater(np.abs(xc - expected).max() / np.abs(self.uvimage).max(), 1e-3)
+
+    def test_calibrated_image_real(self):
+        xc = model.CalibratedUV().simulate_batch(3, self.x, self.gains)
+        self.assertLess(max_hermitian_error(xc) / np.abs(xc).max(), 1e-5)     # float32 round-off
+        full = to_np(func.uv_to_image(torch.tensor(xc)))
+        self.assertLess(np.abs(full.imag).max() / np.abs(full.real).max(), 1e-5)
+
+    def test_batch_gain_estimate_no_shrinkage(self):
+        # unit amplitudes, phases scattered by 60° around 0.3 rad: a complex mean would have |ĝ| ≈ 0.58
+        rng = np.random.default_rng(1)
+        ph = 0.3 + np.radians(60) * rng.standard_normal((4096, 2))
+        g = np.stack([np.cos(ph), np.sin(ph)], -1).reshape(4096, 4)
+        off = np.concatenate([g, np.zeros((4096, 2))], 1)                    # third antenna off (g = 0)
+        est = func.gains_to_complex(func.batch_gain_estimate(torch.tensor(off)))[0]
+        np.testing.assert_allclose(est.abs()[:2].numpy(), 1.0, rtol=1e-12)
+        np.testing.assert_allclose(est.angle()[:2].numpy(), 0.3, atol=0.03)
+        self.assertEqual(float(est.abs()[2]), 0.0)
+        self.assertEqual(func.batch_gain_estimate(torch.tensor(off)).dtype, torch.float64)
+
+    def test_calibrate_uv_zeros(self):
+        x = torch.tensor([[1.0 + 1j, 2.0, 0.0]])
+        m = torch.tensor([[2.0 + 0j, 0.0, 0.0]])
+        torch.testing.assert_close(func.calibrate_uv(x, m), torch.tensor([[0.5 + 0.5j, 0.0, 0.0]]))
+
+
 class TestThermalNoise(unittest.TestCase):
     def test_uv_noise_hermitian_scaled_and_masked(self):
         with _NoiseOverride(2.0):
@@ -298,7 +375,8 @@ class TestThermalNoise(unittest.TestCase):
         i, j, cnt = to_np(D.i_idx), to_np(D.j_idx), to_np(D.counts)
         off = np.isin(i, settings.OFF_ANT) | np.isin(j, settings.OFF_ANT)
         self.assertEqual(cnt[off].max(), 0)                         # off antennas: no integrations
-        self.assertLess(np.abs(N_ - N_.conj().transpose(0, 2, 1)).max(), 1e-5)
+        # N_ = V - signal carries the float32 rounding of V (~1e-7 x |signal|): tolerance relative to the signal
+        self.assertLess(np.abs(N_ - N_.conj().transpose(0, 2, 1)).max(), 1e-5 * max(1.0, np.abs(signal).max()))
         self.assertLess(np.abs(N_[:, np.arange(model.NANT), np.arange(model.NANT)]).max(), 1e-6)
         self.assertLess(np.abs(N_[:, i[cnt == 0], j[cnt == 0]]).max(), 1e-6)
         obs = cnt > 0
@@ -439,6 +517,68 @@ class TestEmbeddings(unittest.TestCase):
         self.assertEqual(out.shape[0], 4)
         self.assertTrue(torch.isfinite(out).all())
 
+    def test_pk_embedding_without_v_ref(self):
+        import embedding
+        pk = np.abs(np.random.default_rng(0).normal(size=(4, settings.N_SUBSETS, 50))).astype(np.float32) + 1e-3
+        net = embedding.PkEmbedding(hidden_dim=16, feat_dim=8).to(embedding.device)
+        # bins without data are 0 in every real pk_cal (they have no frozen statistics)
+        pk[:, ~np.isfinite(net.mu.cpu().numpy().reshape(settings.N_SUBSETS, -1))] = 0.0
+        out = net(pk)
+        self.assertEqual(tuple(out.shape), (4, 8))
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertFalse(hasattr(net, "row"))
+
+    def test_polar_embedding(self):
+        # Stage-1 polar features per uncalibrated antenna: [|v| (M), cos arg v (M), sin arg v (M)]
+        import embedding
+        with _NoiseOverride(0.0):
+            V = model.ReferenceVisFromGains().simulate_batch(3, np.repeat(true_gains_np(), 3, 0))
+        M = model.N_UNCAL
+        out = embedding.VRefPolarEmbedding().to(embedding.device)(V)
+        self.assertEqual(out.shape, (3, 3 * M))
+        self.assertEqual(out.dtype, torch.float64)
+        row = embedding.VRefFirstRowEmbedding()(V).reshape(3, 2, M)                # [Re..., Im...]
+        v = torch.complex(row[:, 0], row[:, 1])
+        a, c, s = out.reshape(3, 3, M).unbind(1)
+        torch.testing.assert_close(a, v.abs(), rtol=1e-6, atol=1e-12)
+        torch.testing.assert_close(c * a, v.real, rtol=1e-5, atol=1e-9)
+        torch.testing.assert_close(s * a, v.imag, rtol=1e-5, atol=1e-9)
+        # v_j = S_ref[r, j] conj(g_j), S_ref ≈ real: |v| = |S_ref| (1 + r) and arg v = -θ
+        z = settings.true_z(M).double()
+        s_row = torch.as_tensor(model.S_REF)[settings.REF_ANT[0], settings.UNCAL_ANT].cpu().to(torch.complex128)
+        torch.testing.assert_close(a[0], s_row.abs() * (1 + z[0, 0::2]), rtol=1e-5, atol=1e-9)
+        torch.testing.assert_close(torch.atan2(s[0], c[0]), -z[0, 1::2] + s_row.angle(), rtol=1e-4, atol=1e-5)
+
+    def test_amp_phase_embedding(self):
+        # Stage-1 features per uncalibrated antenna: [|v| (M), arg v (M)], each affine in one z entry
+        import embedding
+        with _NoiseOverride(0.0):
+            V = model.ReferenceVisFromGains().simulate_batch(3, np.repeat(true_gains_np(), 3, 0))
+        M = model.N_UNCAL
+        emb = embedding.VRefAmpPhaseEmbedding().to(embedding.device)
+        out = emb(V)
+        self.assertEqual(out.shape, (3, 2 * M))
+        self.assertEqual(out.dtype, torch.float64)
+        # undo the frozen normalisation (data/vref_norm.npz) to recover the raw [|v|, arg v]
+        raw = out * emb.sd + emb.mu
+        a, ph = raw.reshape(3, 2, M).unbind(1)
+        # v_j = S_ref[r, j] conj(g_j): |v| = |S_ref| (1 + r), arg v = -θ + arg S_ref (no wrap at ±π)
+        z = settings.true_z(M).double()
+        s_row = torch.as_tensor(model.S_REF)[settings.REF_ANT[0], settings.UNCAL_ANT].cpu().to(torch.complex128)
+        torch.testing.assert_close(a[0].cpu(), s_row.abs() * (1 + z[0, 0::2]), rtol=1e-5, atol=1e-9)
+        torch.testing.assert_close(ph[0].cpu(), -z[0, 1::2] + s_row.angle(), rtol=1e-4, atol=1e-5)
+
+    def test_frozen_normalisation_is_affine_and_fixed(self):
+        # The same (x - mu) / sd for every sample: training/eval mode and the batch composition
+        # change nothing (no per-sample or running statistics)
+        import embedding
+        V = model.ReferenceVisFromGains().simulate_batch(4, np.repeat(true_gains_np(), 4, 0))
+        emb = embedding.VRefAmpPhaseEmbedding().to(embedding.device)
+        out1 = emb.train()(V)
+        out2 = emb.eval()(V[:1])
+        torch.testing.assert_close(out1[:1], out2)
+        self.assertTrue(torch.isfinite(emb.mu).all() and (emb.sd > 0).all())
+
 
 
 class TestDataFreshness(unittest.TestCase):
@@ -458,6 +598,22 @@ class TestDataFreshness(unittest.TestCase):
         np.testing.assert_array_equal(self.load("true_z"), to_np(settings.true_z(model.N_UNCAL)), self.HINT)
         np.testing.assert_allclose(self.load("true_pw"), np.array([settings.TRUE_PW]), err_msg=self.HINT)
 
+    def test_pk_cal_obs_is_exactly_calibrated(self):
+        # data/x_cal_obs = x_obs calibrated with the true gains = the sampled true sky
+        image = self.load("image")[None]
+        expected = model.UVSkyFromImage().simulate_batch(1, image)[:, None] * (to_np(model.UV_COUNT) > 0)
+        xc = model.CalibratedUV(fixed_gains=true_gains_np()).simulate_batch(1, self.load("x_obs")[None], true_gains_np())
+        self.assertLess(np.abs(self.load("x_cal_obs") - xc[0]).max() / np.abs(expected).max(), 1e-5, self.HINT)
+        if settings.NOISE_STD == 0:
+            self.assertLess(np.abs(self.load("x_cal_obs") - expected[0]).max() / np.abs(expected).max(), 1e-5, self.HINT)
+        pk = model.PkFromDirtyImage().simulate_batch(1, model.DirtyImageFromUV().simulate_batch(1, xc))[0]
+        # Compare the bins with data only: round-off-only bins (~1e-15 of the peak, NaN after
+        # func.drop_roundoff_bins, dropped by PkEmbedding and the Fisher forecast) differ between
+        # the device data/ was made on (data/mock_device.npy) and the one the test runs on.
+        drop = lambda p: func.drop_roundoff_bins(torch.as_tensor(np.asarray(p, dtype=np.float64))).numpy()
+        np.testing.assert_allclose(drop(self.load("pk_cal_obs")), drop(pk), rtol=1e-5, equal_nan=True,
+                                   err_msg=self.HINT)
+
     def test_v_ref_obs_matches_simulator(self):
         if settings.NOISE_STD != 0:
             self.skipTest("noisy V_ref_obs cannot be recomputed exactly")
@@ -467,6 +623,7 @@ class TestDataFreshness(unittest.TestCase):
 
     def test_observed_shapes_match_simulator(self):
         self.assertEqual(self.load("pk_obs").shape, (settings.N_SUBSETS, 50), self.HINT)
+        self.assertEqual(self.load("pk_cal_obs").shape, (settings.N_SUBSETS, 50), self.HINT)
         self.assertEqual(self.load("V_ref_obs").shape, (model.NANT, model.NANT), self.HINT)
         self.assertEqual(self.load("obsx_obs").dtype, np.float32, self.HINT)
 

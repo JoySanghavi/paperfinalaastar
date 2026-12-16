@@ -104,10 +104,15 @@ class TestMockData(unittest.TestCase):
 
     def test_observed_files_match_config(self):
         graph = yaml.safe_load(settings.CONFIG_PATH.read_text())["graph"]
-        shapes = {"pk_obs": (settings.N_SUBSETS, 50), "V_ref": (model.NANT, model.NANT)}
+        shapes = {"pk_cal": (settings.N_SUBSETS, 50), "V_ref": (model.NANT, model.NANT)}
         for node, shape in shapes.items():
             with self.subTest(node=node):
                 self.assertEqual(np.load(ROOT / graph[node]["observed"]).shape, shape)
+        # every estimator's evidence is observed; stage 2 uses the calibrated P(k) only
+        for name, node in graph.items():
+            for ev in node.get("evidence", []):
+                self.assertIn("observed", graph[ev], f"{name}: evidence {ev} has no observed file")
+        self.assertEqual(graph["pw"]["evidence"], ["pk_cal"])
 
 
 class TestPlotScripts(unittest.TestCase):
@@ -141,7 +146,11 @@ class TestRun(unittest.TestCase):
         cls.files = sorted((RUN / "samples" / "posterior").glob("*.npz"))
 
     def _priors(self, node):
-        lo, hi = np.array([p[1:] for p in self.cfg["graph"][node]["simulator"]["priors"]], dtype=float).T
+        """(lo, hi) per parameter: uniform → its bounds, normal → (-inf, inf)."""
+        priors = self.cfg["graph"][node]["simulator"]["priors"]
+        lo = np.array([float(p[1]) if p[0] == "uniform" else -np.inf for p in priors])
+        hi = np.array([float(p[2]) if p[0] == "uniform" else np.inf for p in priors])
+        assert all(p[0] in ("uniform", "normal") for p in priors), f"{node}: unsupported prior in {RUN.name}"
         return lo, hi
 
     def _require_samples(self):
@@ -164,6 +173,17 @@ class TestRun(unittest.TestCase):
             s = np.stack([np.load(f)[node] for f in self.files])
             with self.subTest(node=node):
                 self.assertTrue(np.all((s >= lo) & (s <= hi)), f"{RUN.name}: {node} samples outside its priors")
+                self.assertTrue(np.all(np.isfinite(s)), f"{RUN.name}: non-finite {node} samples")
+
+    def test_posterior_gain_amplitudes_positive(self):
+        # (r, θ) runs (g = (1 + r) e^{iθ}): every sample must have |g| = 1 + r > 0
+        import gain_formats
+        fmt = gain_formats.detect_format(self.cfg)
+        if fmt not in ("r_theta", "r_theta_normal"):
+            self.skipTest(f"{RUN.name} uses the {fmt} gain format, not (r, θ)")
+        self._require_samples()
+        z = np.stack([np.load(f)["z"] for f in self.files])
+        self.assertTrue(bool((1 + z[:, 0::2] > 0).all()), f"{RUN.name}: samples with 1 + r <= 0")
 
 
 if __name__ == "__main__":

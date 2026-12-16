@@ -123,12 +123,18 @@ def _numpy(t):
 # ===========================================================================
 
 class GainsFromZ:
-    """gains: z (B, 2 N_UNCAL) perturbations → (B, 2 NANT) interleaved antenna gains."""
+    """
+    gains: z (B, 2 N_UNCAL), interleaved (r, θ) per uncalibrated antenna → (B, 2 NANT)
+    interleaved antenna gains.
+
+    Uncalibrated antennas get g = (1 + r) e^{iθ} (func.z_to_gains); the prior
+    r ~ normal(0, settings.GAIN_R_STD), θ ~ uniform(-π, π) is set in config.yml.
+    """
     def simulate_batch(self, batch_size, z):
         z = _tensor(z)
         assert z.size(1) == 2 * N_UNCAL, \
             f"z has {z.size(1)} params, expected 2*N_UNCAL = {2 * N_UNCAL}"
-        return _numpy(func.theta_to_gains(z))
+        return _numpy(func.z_to_gains(z))
 
 
 class UVTracksFromGains:
@@ -210,11 +216,35 @@ class VisibilitiesWithNoise:
         return _numpy(_tensor(normed_tracked_uv) + _tensor(noiseimage))
 
 
+class CalibratedUV:
+    """
+    x_cal: x calibrated with estimated gains ĝ, (B, S, H, W) complex.
+
+    ĝ = func.batch_gain_estimate of the batch's gains (mean amplitude × circular-mean phase,
+    (1, 2 NANT); a complex mean would shrink when the phases scatter), or `fixed_gains` if given
+    (scripts/gen_mock_data.py: the true gains, exact cancellation). x is divided by the
+    normalised UV map of ĝ, uv_maps(ĝ) / integrations per pixel (func.calibrate_uv); unsampled
+    pixels → 0. Calibrating each sample with its OWN gains would cancel the gains exactly; the
+    batch mean (≈ the stage-1 posterior mean once z comes from the proposal) leaves a residual
+    g / ĝ per sample. Set sample_chunk_size in config.yml so batches are large.
+    """
+    def __init__(self, fixed_gains=None):
+        self.fixed_gains = None if fixed_gains is None else _tensor(fixed_gains).reshape(1, -1)
+
+    def simulate_batch(self, batch_size, x, gains):
+        g = _tensor(gains)
+        g_hat = func.batch_gain_estimate(g) if self.fixed_gains is None else self.fixed_gains.to(g)
+        x = _tensor(x)
+        model_uv = (uv_maps(g_hat) / UNIT_UV).to(x.dtype)           # (1, S, H, W), keep x's precision
+        return _numpy(func.calibrate_uv(x, model_uv))
+
+
 class DirtyImageFromUV:
     """
-    obsx: dirty image (B, S, H, W) real [mK], pixel-aligned with `image`.
+    obsx / obsx_cal: image of x / x_cal, (B, S, H, W) real [mK], pixel-aligned with `image`.
 
-    x is Hermitian (UV maps gridded with conjugates + Hermitian noise), so the imaginary part
+    x is Hermitian (UV maps gridded with conjugates + Hermitian noise; x_cal too, since the
+    calibration map is point-symmetric), so the imaginary part
     is FFT round-off (~1e-7 of the real part) and is dropped: half the memory.
     """
     def simulate_batch(self, batch_size, x):
@@ -222,7 +252,7 @@ class DirtyImageFromUV:
 
 
 class PkFromDirtyImage:
-    """pk_obs: azimuthally averaged P(k) of each subset's dirty image, (B, S, n_bins)."""
+    """pk_obs / pk_cal: azimuthally averaged P(k) of each subset's image (obsx / obsx_cal), (B, S, n_bins)."""
     def simulate_batch(self, batch_size, obsx):
         obsx = _tensor(obsx, dtype=torch.float32)
         B, S, H, W = obsx.shape

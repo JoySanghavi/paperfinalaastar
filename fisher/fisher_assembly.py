@@ -18,15 +18,32 @@ FISHER = "both_numeric", pk_cov_grad_lin / pk_cov_grad_log).
 
 import numpy as np
 
-COND_THRESHOLD = 1e12        # cond(C) above this -> pseudo-inverse (with a warning)
+# cond(C) above this -> pseudo-inverse that drops the near-null directions (with a warning).
+# Genuine band-power covariances here have cond ~1e3-1e4 (default layout, duplicates removed:
+# 3.6e3); duplicate bins at float32 round-off give cond >~ 1e11. 1e10 separates them either way
+# (at 1e12 a duplicate with cond ~5e11 would be inverted, not dropped).
+COND_THRESHOLD = 1e10
 
 
 def safe_inv(C, name="matrix", threshold=COND_THRESHOLD):
-    """inv(C), or the Moore-Penrose pseudo-inverse with a warning if cond(C) > threshold."""
+    """
+    inv(C) for a symmetric matrix, or, if cond(C) > threshold, the pseudo-inverse that DROPS every
+    direction with eigenvalue < max / threshold (with a warning).
+
+    Why the cut matters: noise-free, some low-k bins are identical in the two UV subsets (both
+    sample the same UV pixels there: k = 0.017-0.045 Mpc^-1, 4 pairs for the default layout). Their
+    covariance has null directions at float32 round-off (~1e-14). np.linalg.pinv with its default
+    rcond (~1e-15) would invert them with weights ~1e13, a round-off-driven Fisher term that
+    changes with BLAS thread order. Dropping them is the correct Fisher (a duplicate bin carries no
+    new information) and is deterministic.
+    """
     cond = np.linalg.cond(C)
     if cond > threshold:
-        print(f"[warn] cond({name}) = {cond:.2e} > {threshold:.0e} -- using pinv")
-        return np.linalg.pinv(C)
+        eig = np.linalg.eigvalsh(C)
+        n_drop = int(np.sum(eig < eig.max() / threshold))
+        print(f"[warn] cond({name}) = {cond:.2e} > {threshold:.0e} -- pinv, dropping {n_drop} "
+              f"near-null direction(s) (e.g. duplicate bins)")
+        return np.linalg.pinv(C, rcond=1.0 / threshold, hermitian=True)
     return np.linalg.inv(C)
 
 

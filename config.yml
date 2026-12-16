@@ -2,14 +2,15 @@
 # SKA-Low AA* — joint gain calibration + 21-cm power-spectrum inference with falcon
 #
 # Stage 1  q(z  | V_ref):           gains from the reference-calibrator visibilities
-# Stage 2  q(pw | pk_obs, V_ref):   power spectrum from the dirty-image P(k), marginalising
-#                                   over the gains through V_ref
+# Stage 2  q(pw | pk_cal):          power spectrum from the P(k) of the calibrated image
+#                                   (x divided by the UV map of the batch-mean gains)
 #
 #   z ──► gains ──────────────────────────────────────────────► V_ref   [observed]
-#               └──► stacked_uv ──┐
-#                                 ├──► tracked_uv ──► normed_tracked_uv ──┐
-#   pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x ──► obsx ──► pk_obs [observed]
-#          └──► pk_df              └──► noiseimage ──────────────────────┘
+#           │   └──► stacked_uv ──┐
+#           │                     ├──► tracked_uv ──► normed_tracked_uv ──┐
+#   pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x ──► obsx ──► pk_obs
+#          └──► pk_df              └──► noiseimage ──────────────────────┘    │
+#           └──────────────────────────────────────────────────────────────► x_cal ──► obsx_cal ──► pk_cal [observed]
 #
 # Simulator classes: src/model.py. Set-up (box size, noise, antenna layout, ...):
 # src/settings.py. Observations: data/*.npy, written by `python scripts/gen_mock_data.py`.
@@ -23,7 +24,7 @@ logging:
   wandb:
     enabled: true
     project: Paperenv
-    group: run_06
+    group: run_14
     dir: ${run_dir}
   local:
     enabled: true
@@ -47,8 +48,13 @@ buffer:
   # min_samples, validation_samples and simulate_count scaled down 4x (previously 16384 /
   # 1024 / 2048; max_samples unchanged) to shorten the initial simulation
   # (min_samples + validation_samples = 4352 samples, ~4 MB each).
+  # max_samples 8192 (was 32768): the INITIAL min_samples + validation_samples simulations are
+  # always drawn from the prior (falcon, whatever prior_epochs says). Their calibration gains
+  # (batch estimate, node x_cal) are the prior-median gains (|g| ≈ 1, θ ≈ 0, a 29° phase spread),
+  # so their pk_cal is only weakly calibrated; the buffer drops the oldest training samples beyond
+  # max_samples, which evicts them after ~16 rounds of simulate_count instead of ~56.
   min_samples:         4096
-  max_samples:         32768
+  max_samples:         16384
   validation_samples:  1024
   simulate_count:      512
   simulate_chunk_size: 128
@@ -64,7 +70,14 @@ graph:
   # ── Root nodes (parameters to infer) ──────────────────────────────────────
 
   z:
-    # Gain perturbations of the UNCALIBRATED antennas, interleaved (Re, Im): g = 1 + z.
+    # Gain parameters of the UNCALIBRATED antennas, interleaved (r, θ) per antenna:
+    #   r ~ normal(0, 0.15)  (amplitude 1 + r),   θ ~ normal(0, 0.5)  (phase [rad]; |θ| > π is 6.3σ:
+    #   ~3e-10 per phase, wrapping negligible; run_11 used normal(0, 1.0), 16 % of draws wrapped)
+    # (run_08 had θ ~ uniform(-π, π): the Gaussian estimator never learned the phases, the posterior
+    # wraps around at ±π.)
+    # The gains node maps each pair to g = (1 + r) e^{iθ} (src/functionlistnew.z_to_gains); z = 0 is
+    # unit gain. The priors must alternate ['normal', 0.0, GAIN_R_STD] and ['normal', 0.0, GAIN_TH_STD]
+    # (settings.GAIN_R_STD / GAIN_TH_STD; checked by settings.check_truth_inside_priors).
     # 212 parameters = 2*106: reference antenna 0 (g = 1), 106 uncalibrated (antennas 1-106),
     # none known (g = 1), 200 off with g = 0 (antennas 107-306); REF_ANT / KNOWN_ANT /
     # UNCAL_ANT / OFF_ANT in src/settings.py. The number of priors below must equal 2*len(UNCAL_ANT).
@@ -73,218 +86,218 @@ graph:
     simulator:
       _target_: falcon.priors.Product
       priors:
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
-        - ['uniform', -1.0, 1.0]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
+        - ['normal', 0.0, 0.15]
+        - ['normal', 0.0, 0.5]
     estimator:
       # falcon >= 0.5: estimator options are flat constructor kwargs (no loop/network/
       # optimizer/inference sections).
@@ -295,15 +308,19 @@ graph:
       early_stop_patience: 40
       # New simulations come from the prior for the first 100 epochs, so the network learns
       # V_ref -> z over the whole prior before the proposal starts to narrow.
-      prior_epochs: 100
+      # prior_epochs: 100
       cache_sync_every: 1
       cache_on_device: false
       # Network
-      hidden_dim: 256
+      # 1024 wide: a ReLU MLP needs ~2 active units per near-linear output to pass it through, so
+      # ~2 x 212 here. At 256 (output/run_09) only ~176 units were active in the last layer, fewer
+      # than the 212 outputs, and θ stayed near its prior (posterior std 0.35 rad vs prior 0.5).
+      hidden_dim: 1024
       num_layers: 3
       momentum: 0.10
-      # Floor on the variances the estimator whitens by (input std >= 1e-3; V_ref features
-      # have std ~1.2e-2) and on the latent posterior variance. At 1e-20 a constant input
+      # Floor on the variances the estimator whitens by (input std >= 1e-3; the embedding's features
+      # are already normalised to ~N(0, 1) under the prior with frozen constants, data/vref_norm.npz;
+      # raw |v| had std ~3e2 with the 2.7e5 mK calibrator) and on the latent posterior variance. At 1e-20 a constant input
       # feature was divided by 1e-10, so float rounding became a huge input (output/run_01).
       min_var: 1.0e-6
       eig_update_freq: 1
@@ -319,15 +336,19 @@ graph:
       discard_samples: false
       log_ratio_threshold: -20.0
       embedding:
-        # [Re, Im] of the observed reference row V_ref[r, j] (r in REF_ANT = [0]) for the
-        # uncalibrated antennas j = 1-106 only (always-zero entries masked from the first batch):
-        # 2*M features, M = 106. Baselines to known antennas would be constant (S_ref[r, j]) and
-        # are dropped; baselines to off antennas (107-306) are 0 (no signal, no noise).
-        # All 106 uncalibrated antennas share an observed baseline with antenna 0, so the
-        # reference row constrains every gain. (With uncalibrated 1-206, antennas 201-206 had
-        # none; the upper-triangle variant embedding.VRefUpperTriEmbedding, 2*5671 features for
-        # the default layout, reaches every antenna connected through on-on baselines.)
-        _target_: embedding.VRefFirstRowEmbedding
+        # [|v_j|, arg v_j] of the observed reference row v_j = V_ref[r, j] (r in REF_ANT = [0]) for
+        # the uncalibrated antennas j = 1-106: 2*M features, M = 106. Only V_ref enters (no S_ref):
+        # |v_j| = |S_ref| (1 + r_j) and arg v_j = -θ_j, one feature affine in each z parameter, so the
+        # network only learns a near-identity map. The raw phase needs θ inside (-π, π) (prior
+        # normal(0, 0.5): |θ| > π is 6.3σ; with run_11's normal(0, 1.0) ~16 % of draws aliased by 2π) and S_ref real (calibrator at the phase centre). Baselines to known antennas
+        # would be constant (S_ref[r, j]) and baselines to off antennas (107-306) are 0, so neither is used.
+        # The features are returned as ([|v|, arg v] - mu) / sd with frozen per-feature mu, sd from 128
+        # prior-predictive simulations (data/vref_norm.npz, scripts/gen_mock_data.py): one affine map
+        # for every sample, so the absolute gain amplitude and phase are kept.
+        # Alternatives: embedding.VRefPolarEmbedding ([|v|, cos arg v, sin arg v]; run_09, θ not
+        # learned), embedding.VRefFirstRowEmbedding ([Re, Im] of the same row; run_01-run_07) and
+        # embedding.VRefUpperTriEmbedding ([Re, Im] of every on-on baseline).
+        _target_: embedding.VRefAmpPhaseEmbedding
         _input_:  [V_ref]
     sample_chunk_size: 128
     ray:
@@ -338,9 +359,9 @@ graph:
     # Broken-power-law parameters [log10(A), n1, n2, log10(k_break)]
     #   P(k) = A * (k/k_break)^n1   for k <= k_break
     #          A * (k/k_break)^n2   for k >  k_break
-    # Stage 2: infer sky params from science image, conditioning on V_ref
-    # so the estimator can implicitly marginalise over gain uncertainty.
-    evidence: [pk_obs, V_ref]
+    # Stage 2: infer sky params from the P(k) of the calibrated ("corrected") science image
+    # (pk_cal); no V_ref. The residual calibration errors are marginalised implicitly.
+    evidence: [pk_cal]
     simulator:
       _target_: falcon.priors.Product
       priors:
@@ -361,31 +382,37 @@ graph:
       max_epochs: 400
       batch_size: 128
       prior_epochs: 100
-      early_stop_patience: 64
+      # = max_epochs: early stopping never fires. pk_cal keeps changing while stage 1 learns the gains
+      # (run_08 stopped at epoch 71 with patience 64).
+      early_stop_patience: 400
       # Network
       net_type: maf # nsf, zuko_gf, maf, nice, sospf, naf, gf
       theta_norm: true
       # Optimizer
       lr: 0.001
-      lr_decay_factor: 0.5
-      lr_patience: 16
+      lr_decay_factor: 0.8
+      lr_patience: 20
       # Inference
       gamma: 0.5
-      discard_samples: true
+      num_proposals: 2048
+      # false (run_13; true up to run_12): no samples dropped by log ratio, so the training set is not
+      # thinned towards the current posterior estimate (run_12: pw posterior biased along log A–k_break)
+      discard_samples: false
       log_ratio_threshold: -20
       sample_reference_posterior: true
-      use_best_models: true
+      use_best_models: false
       embedding:
-        # MLP(log10 pk_obs, empty + no-data k-bins masked) -> feat_dim, plus [Re, Im] of the
-        # observed V_ref reference row (baselines from REF_ANT to every other antenna that is
-        # on): feat_dim + 2*M, M = 106 for the default layout.
-        # Upper-triangle variant: embedding.PkVRefUpperEmbedding
-        _target_: embedding.PkVRefEmbedding
+        # MLP(log10 pk_cal, empty + no-data k-bins masked) -> feat_dim. No V_ref.
+        # log10 pk_cal is normalised per (subset, bin) as (log10 P - mu) / sd with frozen mu, sd from
+        # 128 prior-predictive simulations (data/pk_cal_norm.npz, scripts/gen_mock_data.py) before
+        # the MLP: the same affine map for every sample, so log A stays an absolute shift.
+        # (Dirty image + V_ref, run_01-run_08: embedding.PkVRefEmbedding, _input_ [pk_obs, V_ref].)
+        _target_: embedding.PkEmbedding
         hidden_dim: 256
         feat_dim:   128
         roundoff_rtol: 1.0e-11   # pk bins below this x subset peak = FFT round-off → masked
         log_floor:     1.0e-15   # log10(pk.clamp(min=log_floor)); bins with data >= 1e-3
-        _input_:  [pk_obs, V_ref]
+        _input_:  [pk_cal]
     ray:
       num_gpus: 0.9
 
@@ -393,7 +420,7 @@ graph:
 
   gains:
     # Antenna gains (B, 2*307), interleaved (Re, Im), by the index arrays of src/settings.py:
-    # reference and known g = 1, uncalibrated g = 1 + z, off g = 0.
+    # reference and known g = 1, uncalibrated g = (1 + r) e^{iθ} (func.z_to_gains(z)), off g = 0.
     parents: [z]
     simulator:
       _target_: model.GainsFromZ
@@ -472,11 +499,36 @@ graph:
     # observed: "data/obsx_obs.npy"
 
   pk_obs:
-    # Azimuthally averaged P(k) of each subset's dirty image (B, 2, n_bins).
+    # Azimuthally averaged P(k) of each subset's dirty image (B, 2, n_bins). Diagnostic since
+    # stage 2 uses pk_cal (calibrated image); not used by any estimator.
     parents: [obsx]
     simulator:
       _target_: model.PkFromDirtyImage
-    observed: "data/pk_obs.npy"
+    # observed: "data/pk_obs.npy"   # (stage-2 evidence in run_01-run_08, with V_ref)
+  x_cal:
+    # x calibrated with estimated gains (B, 2, 128, 128): x / (uv map of ĝ / integrations per
+    # pixel), unsampled pixels 0 (func.calibrate_uv). ĝ = the MEAN gains of the batch (complex
+    # mean): once z is drawn from the stage-1 posterior, ĝ ≈ the posterior mean and each sample
+    # keeps a residual g / ĝ (calibrating with its own gains would cancel them exactly). The
+    # initial buffer is drawn from the prior: uniform phases, ĝ ≈ 0, pk_cal meaningless (no
+    # fallback); buffer.max_samples is small so these are evicted early.
+    parents: [x, gains]
+    simulator:
+      _target_: model.CalibratedUV
+    # Batches of 512 (= buffer.simulate_count), so the batch estimate is never over a few samples
+    sample_chunk_size: 512
+  obsx_cal:
+    # "Corrected" image of x_cal (B, 2, 128, 128) real [mK].
+    parents: [x_cal]
+    simulator:
+      _target_: model.DirtyImageFromUV
+  pk_cal:
+    # P(k) of each subset's corrected image (B, 2, n_bins): stage-2 evidence. The observation
+    # (scripts/gen_mock_data.py) is x_obs calibrated with the exact true gains.
+    parents: [obsx_cal]
+    simulator:
+      _target_: model.PkFromDirtyImage
+    observed: "data/pk_cal_obs.npy"
 
   V_ref:
     # Reference visibilities G S_ref G† + noise (B, 307, 307) complex. S_ref (the known

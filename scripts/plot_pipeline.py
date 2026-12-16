@@ -301,8 +301,11 @@ check("|S_ref| inside [min, max] of |FFT(calibrator)| (σ = 0.3 px → 3% spread
 check("S_ref phase on observed baselines", f"{np.abs(np.angle(Sv)).max():.1e}", "0", np.abs(np.angle(Sv)).max() < 1e-4)
 check("S_ref = 0 on unobserved baselines and diagonal", np.abs(S_ref[~obs]).max(), "0", np.abs(S_ref[~obs]).max() == 0)
 Vexp = g[:, None] * S_ref * g.conj()[None, :]
-check("V_ref (model node) = gᵢ S_ref gⱼ*", np.abs(V_ref - Vexp).max(), "≈ 0", np.abs(V_ref - Vexp).max() < 1e-6)
-check("V_ref Hermitian", np.abs(V_ref - V_ref.conj().T).max(), "≈ 0", np.abs(V_ref - V_ref.conj().T).max() < 1e-6)
+# Relative to max |V|: float32 rounding scales with the calibrator flux (an absolute 1e-6 fails at 2.7e5 mK)
+Vscale = np.abs(Vexp).max()
+dV, dH = np.abs(V_ref - Vexp).max() / Vscale, np.abs(V_ref - V_ref.conj().T).max() / Vscale
+check("V_ref (model node) = gᵢ S_ref gⱼ*  (max |ΔV| / max |V|)", dV, "≈ 0", dV < 1e-5)
+check("V_ref Hermitian  (max |V - V†| / max |V|)", dH, "≈ 0", dH < 1e-5)
 
 fig, ax = plt.subplots(2, 4, figsize=(21, 9.5), constrained_layout=True)
 z = 4
