@@ -101,7 +101,7 @@ NOISE_UNIT   = "Jy"
 # (it repeats every sidereal day), so every baseline / UV pixel has N_DAYS times the integrations
 # and src/model.py divides the noise by sqrt(N_DAYS). The signal and the gains are the same every day.
 #   e.g. N_DAYS = 250  →  T_OBS_H = 1000 h  →  noise / sqrt(250)
-N_DAYS  = 25000                        # 1000 h
+N_DAYS  = 250                        # 1000 h
 T_OBS_H = N_DAYS * TOTAL_TIME_H      # total observing time [h] (derived)
 
 # ---------------------------------------------------------------------------
