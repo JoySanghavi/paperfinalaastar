@@ -31,6 +31,7 @@ Sections
   8. Units                  comoving_distance, mK_per_jansky, mK_to_jansky, jansky_to_mK
 """
 
+import os
 import warnings
 
 import numpy as np
@@ -39,8 +40,24 @@ import torch
 import settings
 
 # Kept for reproducibility of existing notebooks and runs, which import this module and
-# rely on the global RNG state it sets.
+# rely on the global RNG state it sets. NOT enough for falcon: every Ray actor imports this module,
+# so every actor would start from the same seed and draw the same random numbers (df, noise, V_ref
+# and the proposals all identical). The stochastic nodes therefore reseed with fresh_seed().
 torch.manual_seed(42)
+
+
+def fresh_seed() -> int:
+    """
+    Reseed torch's global CPU and CUDA generators from OS entropy; returns the seed.
+
+    Called once per process by the stochastic falcon nodes (model.py, `fresh_seed: true` in
+    config.yml) and on importing embedding.py (the z / pw estimator actors), so that no two Ray
+    actors share a random stream. Scripts and tests that need reproducible draws seed explicitly
+    after importing.
+    """
+    seed = int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1)
+    torch.manual_seed(seed)
+    return seed
 
 
 # ===========================================================================

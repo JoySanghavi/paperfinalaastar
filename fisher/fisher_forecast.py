@@ -8,9 +8,11 @@ concatenated — the pk_cal the SBI estimator sees:
 
     d = [P_0(k), P_1(k)]   measured from the corrected images obsx_cal   (length n_subsets * n_bins)
 
-The observation is calibrated with the exact true gains (scripts/gen_mock_data.py,
-model.CalibratedUV(fixed_gains=...)), and so is every realisation here (func.calibrate_uv): with
-NOISE_STD = 0 the gains cancel, so this is the forecast for perfectly calibrated data. The SBI
+The observation is calibrated with the exact true gains, every visibility corrected before gridding
+(scripts/gen_mock_data.py, model.observe_per_frame), and so is every realisation here
+(model.CalibratedUV(fixed_gains=true gains), the same statistics; at NOISE_STD = 0 the exact
+cancellation func.calibrate_uv): the gains cancel in the signal, so this is the forecast for
+perfectly calibrated data. The SBI
 posterior also marginalises the residual calibration errors of its training simulations (batch-
 mean gains), so it should be no narrower than this.
 
@@ -213,9 +215,16 @@ def band_powers(delta_batch: torch.Tensor) -> torch.Tensor:
         # (skipped at zero noise so the RNG stream — and the forecast — stay unchanged)
         white  = torch.randn(normed.shape, device=device)
         normed = normed + torch.fft.fft2(white, norm="ortho") * (NOISE_STD * model.UV_NOISE_SCALE)
-    # Calibrate with the exact true gains, as the observation (model.CalibratedUV(fixed_gains=
-    # true_gains)): x / (stacked_uv / unit_uv), unsampled pixels 0. Noise-free: the gains cancel.
-    x_cal    = func.calibrate_uv(normed, stacked_uv / unit_uv)
+    # Calibrate with the exact true gains, as the observation: every visibility corrected by
+    # 1/(g_a g_b*) before gridding (model.CalibratedUV; the gains passed with batch 1, so uv(g/g) is
+    # computed once and broadcast over the b skies). The signal cancels exactly; the noise is x's
+    # noise weighted per visibility. Noise-free: x / (stacked_uv / unit_uv) is the same exact
+    # cancellation and draws no random numbers, so the noise-free forecast is unchanged.
+    if NOISE_STD > 0:
+        x_cal = torch.as_tensor(model.CalibratedUV(fixed_gains=true_gains, noise_std=NOISE_STD).simulate_batch(
+            len(normed), normed, uvimage, stacked_uv, true_gains), device=device)
+    else:
+        x_cal = func.calibrate_uv(normed, stacked_uv / unit_uv)
     obsx     = func.uv_to_image(x_cal)                                 # (b, 2, H, W)
 
     b, s, H, W = obsx.shape

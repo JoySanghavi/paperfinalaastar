@@ -215,12 +215,21 @@ class TestBundle(unittest.TestCase):
         # 0.73%. A DATA_SPACE = "log" forecast never reads the linear gradient.
         if fcfg.DATA_SPACE == "linear":
             self.assertTrue(np.all(R["fd_convergence"][np.isfinite(R["fd_convergence"])] < 0.01))
-        # band power is linear in A, so d<P>/d log10(A) = ln(10) <P>
-        rel = np.abs(R["pk_grad"][0] - np.log(10) * R["pk_model_fid"]) / np.abs(np.log(10) * R["pk_model_fid"])
-        self.assertLess(np.median(rel), 1e-2)
-        # the forecast uses the log-space gradient: ln P is exactly linear in log10(A), so
-        # d<ln P>/d log10(A) = ln(10) in every bin (paired seeds: no Monte-Carlo scatter)
-        np.testing.assert_allclose(R["pk_grad_log"][0], np.log(10), rtol=1e-4)
+        if settings.NOISE_STD == 0:
+            # band power is linear in A, so d<P>/d log10(A) = ln(10) <P>
+            rel = np.abs(R["pk_grad"][0] - np.log(10) * R["pk_model_fid"]) / np.abs(np.log(10) * R["pk_model_fid"])
+            self.assertLess(np.median(rel), 1e-2)
+            # the forecast uses the log-space gradient: ln P is exactly linear in log10(A), so
+            # d<ln P>/d log10(A) = ln(10) in every bin (paired seeds: no Monte-Carlo scatter)
+            np.testing.assert_allclose(R["pk_grad_log"][0], np.log(10), rtol=1e-4)
+        else:
+            # With noise, <P> = signal + noise and only the signal scales with A, so
+            # d<P>/d log10(A) = ln(10) × signal: divided by ln(10) <P> it is the signal fraction of each
+            # band power, in [0, 1] (paired seeds: the noise cancels in the finite difference). The same
+            # holds for d<ln P>/d log10(A) / ln(10). Not all bins may be pure noise.
+            for frac in (R["pk_grad"][0] / (np.log(10) * R["pk_model_fid"]), R["pk_grad_log"][0] / np.log(10)):
+                self.assertTrue(np.all((frac > -1e-3) & (frac < 1 + 1e-3)), f"signal fraction outside [0, 1]: {frac}")
+                self.assertGreater(frac.max(), 0.05, "no k-bin has any signal: gradient broken?")
         if "fd_convergence_log" in R:
             conv = R["fd_convergence_log"]
             self.assertTrue(np.all(conv[np.isfinite(conv)] < 0.01))

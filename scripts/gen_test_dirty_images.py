@@ -26,8 +26,9 @@ Writes to data/test/:
   dirty_cal.npy           (2, H, W)       dirty CALIBRATED image per subset [mK]
   pk_uncal.npy            (2, n_bins)     P(k) of dirty_uncal                  [mK² Mpc²]
   pk_cal.npy              (2, n_bins)     P(k) of dirty_cal                    [mK² Mpc²]
-  dirty_corr.npy          (2, H, W)       CORRECTED image: x_uncal calibrated (func.calibrate_uv, as the
-                                          x_cal node) with ĝ = gains A × a typical stage-1 error
+  dirty_corr.npy          (2, H, W)       CORRECTED image: x_uncal calibrated (model.CalibratedUV, as the
+                                          x_cal node: every visibility corrected, then gridded) with
+                                          ĝ = gains A × a typical stage-1 error
                                           (CORR_ERR); what a training simulation looks like
   pk_corr.npy             (2, n_bins)     P(k) of dirty_corr                   [mK² Mpc²]
   true_z_B, gains_B, dirty_uncal_B, pk_uncal_B .npy   the same for gain set B: another draw of z from the prior
@@ -130,9 +131,13 @@ true_gains_B = model.GainsFromZ().simulate_batch(1, to_numpy(true_z_B))
 _, _, dirty_uncal_B, pk_uncal_B = observe(true_gains_B, uvimage)
 
 
-def correct(x, g_hat):
-    """Calibrate a normalised UV map with gains g_hat (as the x_cal node) → x_cal, image, P(k)."""
-    x_c = model.CalibratedUV(fixed_gains=g_hat).simulate_batch(1, x, g_hat)
+def correct(x, g_hat, sky, gains=true_gains):
+    """
+    Calibrate x (the UV sky `sky` observed through `gains`) with g_hat as the x_cal node does — every
+    visibility corrected by 1/(ĝ_a ĝ_b*) before gridding (model.CalibratedUV) → x_cal, image, P(k).
+    """
+    stacked = model.UVTracksFromGains().simulate_batch(1, gains)
+    x_c = model.CalibratedUV(fixed_gains=g_hat).simulate_batch(1, x, sky, stacked, gains)
     img = model.DirtyImageFromUV().simulate_batch(1, x_c)
     return x_c, img, model.PkFromDirtyImage().simulate_batch(1, img)
 
@@ -140,7 +145,7 @@ def correct(x, g_hat):
 z_hat = to_numpy(true_z) + np.tile([CORR_ERR[0], np.radians(CORR_ERR[1])], model.N_UNCAL) \
     * np.random.default_rng(CORR_SEED).standard_normal(to_numpy(true_z).shape)
 g_hat_A = model.GainsFromZ().simulate_batch(1, z_hat)
-_, dirty_corr, pk_corr = correct(x_uncal, g_hat_A)
+_, dirty_corr, pk_corr = correct(x_uncal, g_hat_A, uvimage)
 
 uv_count = to_numpy(model.UV_COUNT)[0]                                       # (2, H, W)
 sampled  = uv_count > 0
@@ -200,7 +205,7 @@ err = np.abs(normed_c[0] - uvimage[0][None] * sampled).max()
 print(f"[{'PASS' if err < 1e-4 else 'FAIL'}] unit gains: UV map = uvimage on sampled px, 0 elsewhere  "
       f"(max err {err:.2e})")
 if settings.NOISE_STD == 0:
-    x_exact, _, _ = correct(x_uncal, true_gains)
+    x_exact, _, _ = correct(x_uncal, true_gains, uvimage)
     err = np.abs(x_exact[0] - x_cal[0]).max() / np.abs(x_cal).max()
     print(f"[{'PASS' if err < 1e-5 else 'FAIL'}] calibrating gains A with the exact gains = unit-gain UV map "
           f"(gains cancel; max rel err {err:.1e})")
@@ -426,7 +431,7 @@ make_figure(image, dirty_cal, dirty_uncal, dirty_uncal_B, dirty_corr, pk_true, p
 image_g   = to_numpy(GAUSS_PEAK * func.gaussian_2d(size=N, sigma=GAUSS_SIGMA_PX, device=model.device))[None]
 uvimage_g = model.UVSkyFromImage().simulate_batch(1, image_g)
 _, x_uncal_g, dirty_uncal_g, pk_uncal_g = observe(true_gains, uvimage_g)
-_, dirty_corr_g, pk_corr_g = correct(x_uncal_g, g_hat_A)
+_, dirty_corr_g, pk_corr_g = correct(x_uncal_g, g_hat_A, uvimage_g)
 _, _, dirty_uncal_gB, pk_uncal_gB = observe(true_gains_B, uvimage_g)
 _, _, dirty_cal_g,   pk_cal_g   = observe(unit_gains, uvimage_g)
 pk_true_g = to_numpy(model.pk_measurer(torch.tensor(image_g, device=model.device))[1][0])

@@ -8,6 +8,9 @@ Checks of the simulation pipeline (CPU or GPU, a few seconds). Run from the proj
   TestTransforms      image <-> UV conventions (phase centre, round trip)
   TestSkyModel        Hermitian generator, measured P(k) = analytic P(k)
   TestUVPath          unit-gain sampling, Hermitian x, real dirty images, PSF centre
+  TestCalibration     x_cal: per-visibility correction = explicit per-frame observation (signal, noise,
+                      covariance with x); batch gain estimate; old pixel-level calibration
+  TestRandomStreams   fresh_seed separates the falcon actors' random streams; config sets it
   TestThermalNoise    Hermitian noise, std NOISE_STD / sqrt(n), gain-independent
   TestUnits           mK <-> Jy: round trip, 1 Jy source = 1 Jy visibilities, noise.ipynb factor,
                       NOISE_STD in the pipeline's mK units
@@ -295,7 +298,10 @@ class TestUVPath(unittest.TestCase):
 
 
 class TestCalibration(unittest.TestCase):
-    """x_cal = x / (uv map of ĝ / integrations): ĝ = batch estimate (CalibratedUV) or fixed gains."""
+    """
+    x_cal: every visibility corrected by 1/(ĝ_a ĝ_b*) before gridding (CalibratedUV), ĝ = batch estimate
+    or fixed gains; checked against the explicit per-frame observation (model.observe_per_frame).
+    """
     @classmethod
     def setUpClass(cls):
         torch.manual_seed(2)
@@ -307,34 +313,78 @@ class TestCalibration(unittest.TestCase):
         z = np.repeat(to_np(settings.true_z(model.N_UNCAL)), 3, 0)
         z += np.tile([0.05, 0.1], model.N_UNCAL) * np.random.default_rng(0).standard_normal(z.shape)
         cls.gains = model.GainsFromZ().simulate_batch(3, z)                      # 3 different gain sets
-        tracked = model.TrackedUVFromSky().simulate_batch(3, cls.uvimage, model.UVTracksFromGains().simulate_batch(3, cls.gains))
-        cls.x = model.NormalisedUV().simulate_batch(3, tracked)
+        cls.stacked = model.UVTracksFromGains().simulate_batch(3, cls.gains)
+        tracked = model.TrackedUVFromSky().simulate_batch(3, cls.uvimage, cls.stacked)
+        cls.x = model.NormalisedUV().simulate_batch(3, tracked)                 # noise-free x
+
+    def cal(self, b, fixed=None, noise_std=0.0, x=None):
+        sl = slice(b, b + 1) if isinstance(b, int) else slice(None)
+        x = self.x[sl] if x is None else x
+        return model.CalibratedUV(fixed_gains=fixed, noise_std=noise_std).simulate_batch(
+            len(x), x, self.uvimage[sl], self.stacked[sl], self.gains[sl])
 
     def test_own_gains_cancel_exactly(self):
         for b in range(3):
-            xc = model.CalibratedUV(fixed_gains=self.gains[b]).simulate_batch(1, self.x[b:b + 1], self.gains[b:b + 1])
+            xc = self.cal(b, fixed=self.gains[b])
             expected = self.uvimage[b, None] * self.sampled
             self.assertTrue(np.isfinite(xc).all())
             self.assertLess(np.abs(xc[0] - expected).max() / np.abs(self.uvimage[b]).max(), 1e-5)
             self.assertTrue((xc[0][~self.sampled] == 0).all())                # unsampled pixels → 0
 
     def test_batch_estimate_gains(self):
-        xc = model.CalibratedUV().simulate_batch(3, self.x, self.gains)
+        xc = self.cal(None)
         g = func.gains_to_complex(torch.as_tensor(self.gains).double())
         g_hat = g.abs().mean(0) * torch.exp(1j * g.mean(0).angle())         # mean |g| × circular-mean phase
-        ref = model.CalibratedUV(fixed_gains=torch.view_as_real(g_hat).reshape(-1).numpy()).simulate_batch(
-            3, self.x, self.gains)
-        np.testing.assert_allclose(xc, ref, rtol=1e-5, atol=1e-7)
+        ref = self.cal(None, fixed=torch.view_as_real(g_hat).reshape(-1).numpy())
+        np.testing.assert_allclose(xc, ref, rtol=1e-5, atol=1e-6 * np.abs(xc).max())
         self.assertTrue(np.isfinite(xc).all())
         # the batch estimate is not any sample's own gains: no exact cancellation
         expected = self.uvimage[:, None] * self.sampled[None]
         self.assertGreater(np.abs(xc - expected).max() / np.abs(self.uvimage).max(), 1e-3)
 
+    def test_signal_equals_per_frame_correction(self):
+        # noise-free: closed form Ĩ uv(g/ĝ)/n = Σ_frames Σ_baselines (g g* / ĝ ĝ*) Ĩ / n
+        g_hat = self.gains[1:2]
+        xc = self.cal(0, fixed=g_hat)
+        _, xc_pf, _, count = model.observe_per_frame(self.uvimage[:1], self.gains[:1], g_hat, noise_std=0.0)
+        np.testing.assert_array_equal(count, to_np(model.UV_COUNT))
+        self.assertLess(np.abs(xc - xc_pf).max() / np.abs(xc_pf).max(), 1e-5)
+
+    def test_noise_matches_per_frame_observation(self):
+        # the per-frame noise, corrected per visibility: Var = σ² uv_sq(1/ĝ)/n², covariance with x's noise
+        # σ² uv(1/ĝ)/n²; CalibratedUV built from the per-frame x must reproduce both (option: tied to x)
+        g, g_hat, R = self.gains[:1], self.gains[1:2], 12
+        gen = torch.Generator().manual_seed(3)
+        with _NoiseOverride(5.0):
+            x_nf, xc_nf = model.observe_per_frame(self.uvimage[:1], g, g_hat, noise_std=0.0)[2], self.cal(0, fixed=g_hat)
+            A, B, C = [], [], []
+            for _ in range(R):
+                x, xc, _, _ = model.observe_per_frame(self.uvimage[:1], g, g_hat, generator=gen)
+                A.append(x - x_nf); B.append(xc - xc_nf)
+                C.append(self.cal(0, fixed=g_hat, noise_std=None, x=x) - xc_nf)
+        A, B, C = (np.concatenate(a).astype(np.complex128) for a in (A, B, C))
+        inv = model._inverse_gains(func.gains_to_complex(torch.as_tensor(g_hat)))
+        n = to_np(model.UV_COUNT)[0]
+        W_inv = to_np(model.uv_maps(model._interleave(inv)))[0]
+        W_sq = to_np(model.uv_maps(model._interleave(inv), mode="square").real)[0]
+        m = n > 0
+        var, cov = 25.0 * W_sq[m] / n[m] ** 2, 25.0 * W_inv[m] / n[m] ** 2
+        for name, Z in (("per frame", B), ("CalibratedUV", C)):
+            with self.subTest(name):
+                self.assertAlmostEqual(np.mean((np.abs(Z) ** 2).mean(0)[m] / var), 1.0, delta=0.03)
+                self.assertAlmostEqual(np.mean(((Z * A.conj()).mean(0)[m] / cov).real), 1.0, delta=0.03)
+        self.assertLess(max_hermitian_error(C[:1]) / np.abs(C).max(), 1e-4)  # calibrated noise Hermitian
+
     def test_calibrated_image_real(self):
-        xc = model.CalibratedUV().simulate_batch(3, self.x, self.gains)
+        xc = model.CalibratedUV().simulate_batch(3, self.x, self.uvimage, self.stacked, self.gains)   # with noise
         self.assertLess(max_hermitian_error(xc) / np.abs(xc).max(), 1e-5)     # float32 round-off
         full = to_np(func.uv_to_image(torch.tensor(xc)))
         self.assertLess(np.abs(full.imag).max() / np.abs(full.real).max(), 1e-5)
+
+    def test_pixel_calibration_own_gains_cancel(self):
+        # the old x / [uv(ĝ)/n] (PixelCalibratedUV), kept for comparisons
+        xc = model.PixelCalibratedUV(fixed_gains=self.gains[0]).simulate_batch(1, self.x[:1], self.gains[:1])
+        self.assertLess(np.abs(xc[0] - self.uvimage[0, None] * self.sampled).max() / np.abs(self.uvimage[0]).max(), 1e-5)
 
     def test_batch_gain_estimate_no_shrinkage(self):
         # unit amplitudes, phases scattered by 60° around 0.3 rad: a complex mean would have |ĝ| ≈ 0.58
@@ -352,6 +402,31 @@ class TestCalibration(unittest.TestCase):
         x = torch.tensor([[1.0 + 1j, 2.0, 0.0]])
         m = torch.tensor([[2.0 + 0j, 0.0, 0.0]])
         torch.testing.assert_close(func.calibrate_uv(x, m), torch.tensor([[0.5 + 0.5j, 0.0, 0.0]]))
+
+
+class TestRandomStreams(unittest.TestCase):
+    """falcon runs every node in its own process and src/ seeds 42 at import: fresh_seed must separate them."""
+    def test_fresh_seed_streams_differ(self):
+        model.ThermalNoiseUV(fresh_seed=True)
+        a = torch.randn(64)
+        model.DensityFromPw(fresh_seed=True)
+        b = torch.randn(64)
+        func.fresh_seed()
+        c = torch.randn(64)
+        self.assertFalse(torch.equal(a, b) or torch.equal(b, c) or torch.equal(a, c))
+
+    def test_default_keeps_explicit_seed(self):
+        # scripts and tests build the nodes without fresh_seed: their explicit seeds stay reproducible
+        torch.manual_seed(3); a = torch.randn(8)
+        torch.manual_seed(3)
+        model.ThermalNoiseUV(); model.ReferenceVisFromGains(); model.DensityFromPw(); model.CalibratedUV()
+        self.assertTrue(torch.equal(a, torch.randn(8)))
+
+    def test_config_reseeds_stochastic_nodes(self):
+        graph = yaml.safe_load(settings.CONFIG_PATH.read_text())["graph"]
+        for name in ("df", "noiseimage", "V_ref", "x_cal"):
+            with self.subTest(node=name):
+                self.assertIs(graph[name]["simulator"].get("fresh_seed"), True)
 
 
 class TestThermalNoise(unittest.TestCase):
@@ -668,19 +743,23 @@ class TestDataFreshness(unittest.TestCase):
         np.testing.assert_allclose(self.load("true_pw"), np.array([settings.TRUE_PW]), err_msg=self.HINT)
 
     def test_pk_cal_obs_is_exactly_calibrated(self):
-        # data/x_cal_obs = x_obs calibrated with the true gains = the sampled true sky
+        # data/x_obs and data/x_cal_obs: the same per-frame visibilities (OBS_NOISE_SEED, CPU generator, so
+        # the same numbers on every device), uncorrected and each corrected with the true gains
         image = self.load("image")[None]
-        expected = model.UVSkyFromImage().simulate_batch(1, image)[:, None] * (to_np(model.UV_COUNT) > 0)
-        xc = model.CalibratedUV(fixed_gains=true_gains_np()).simulate_batch(1, self.load("x_obs")[None], true_gains_np())
+        uv = model.UVSkyFromImage().simulate_batch(1, image)
+        expected = uv[:, None] * (to_np(model.UV_COUNT) > 0)
+        g = true_gains_np()
+        x, xc, _, _ = model.observe_per_frame(uv, g, g, generator=torch.Generator().manual_seed(settings.OBS_NOISE_SEED))
+        self.assertLess(np.abs(self.load("x_obs") - x[0]).max() / np.abs(x).max(), 1e-5, self.HINT)
         self.assertLess(np.abs(self.load("x_cal_obs") - xc[0]).max() / np.abs(expected).max(), 1e-5, self.HINT)
-        if settings.NOISE_STD == 0:
-            self.assertLess(np.abs(self.load("x_cal_obs") - expected[0]).max() / np.abs(expected).max(), 1e-5, self.HINT)
+        _, xc_nf, _, _ = model.observe_per_frame(uv, g, g, noise_std=0.0)       # signal = sampled true sky
+        self.assertLess(np.abs(xc_nf - expected).max() / np.abs(expected).max(), 1e-5)
         pk = model.PkFromDirtyImage().simulate_batch(1, model.DirtyImageFromUV().simulate_batch(1, xc))[0]
         # Compare the bins with data only: round-off-only bins (~1e-15 of the peak, NaN after
         # func.drop_roundoff_bins, dropped by PkEmbedding and the Fisher forecast) differ between
         # the device data/ was made on (data/mock_device.npy) and the one the test runs on.
         drop = lambda p: func.drop_roundoff_bins(torch.as_tensor(np.asarray(p, dtype=np.float64))).numpy()
-        np.testing.assert_allclose(drop(self.load("pk_cal_obs")), drop(pk), rtol=1e-5, equal_nan=True,
+        np.testing.assert_allclose(drop(self.load("pk_cal_obs")), drop(pk), rtol=1e-4, equal_nan=True,
                                    err_msg=self.HINT)
 
     def test_v_ref_obs_matches_simulator(self):

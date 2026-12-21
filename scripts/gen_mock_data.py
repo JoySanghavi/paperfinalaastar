@@ -3,24 +3,31 @@ Generate the mock observation (and truth) that falcon conditions on.
 
 The observation is produced by the SAME simulator nodes falcon trains on (src/model.py),
 with the truth from src/settings.py, so the mock data and the training simulations cannot
-drift apart. Re-run this whenever src/settings.py changes.
+drift apart. The science observation is made explicitly, one 30 s frame at a time
+(model.observe_per_frame): every visibility of every frame gets its own noise draw, x_obs is the
+per-pixel mean of the visibilities and x_cal_obs the per-pixel mean of the visibilities each
+corrected by the true gains 1/(g_a g_b*) — what an observer does, and what the x / x_cal nodes
+reproduce statistically. Re-run this whenever src/settings.py changes.
 
 Writes to data/:
   Observed by falcon (config.yml `observed:`)
     pk_cal_obs.npy        (2, n_bins)      P(k) of the calibrated image per subset  [Stage 2]
-                                           (x_obs calibrated with the exact true gains)
+                                           (every visibility corrected with the exact true gains)
     V_ref_obs.npy         (N_ON, N_ON) complex  reference visibilities G S_ref G† + N  [Stage 1],
                                            on the antennas that are on: rows / columns ON_ANT.npy
   Intermediate products (analysis / notebooks)
     pk_obs.npy            (2, n_bins)        P(k) of the dirty image per UV subset (diagnostic)
-    x_cal_obs.npy         (2, H, W) complex  x_obs calibrated with the true gains (gains cancel)
+    x_cal_obs.npy         (2, H, W) complex  the same visibilities as x_obs, each corrected with the true
+                                             gains before gridding (signal = sampled true sky)
     obsx_cal_obs.npy      (2, H, W) real     corrected images [mK]
   The image chain, step by step (noise is gain-independent: it is added after the gains):
     image.npy             (H, W)             1. true science sky [mK]
     x_nf_obs.npy          (2, H, W) complex  2. visibilities through the true gains and the UV sampling,
-                                                normalised per UV pixel, noise-free
+                                                normalised per UV pixel, noise-free (per frame, = the
+                                                NormalisedUV node to float32 rounding)
     obsx_nf_obs.npy       (2, H, W) real     3. noise-free uncalibrated dirty image = iFFT of 2 [mK]
-    noise_uv_obs.npy      (2, H, W) complex  4. noise visibilities: NOISE_STD / sqrt(n N_DAYS) per UV pixel
+    noise_uv_obs.npy      (2, H, W) complex  4. noise per UV pixel = x_obs − x_nf_obs: mean of the per-frame
+                                                noise draws, std NOISE_STD / sqrt(n) (NOISE_STD includes N_DAYS)
     noise_image_obs.npy   (2, H, W) real     5. noise image = iFFT of 4 [mK]
     x_obs.npy             (2, H, W) complex  2 + 4: normalised UV maps incl. noise
     obsx_obs.npy          (2, H, W) real     6. noisy uncalibrated dirty image = iFFT(2 + 4) = 3 + 5 [mK]
@@ -103,9 +110,20 @@ image      = model.SkyImageFromBrightness().simulate_batch(1, bt)
 uvimage    = model.UVSkyFromImage().simulate_batch(1, image)
 stacked_uv = model.UVTracksFromGains().simulate_batch(1, gains)
 tracked_uv = model.TrackedUVFromSky().simulate_batch(1, uvimage, stacked_uv)
-normed_uv  = model.NormalisedUV().simulate_batch(1, tracked_uv)
-noiseimage = model.ThermalNoiseUV().simulate_batch(1, uvimage)
-x_obs      = model.VisibilitiesWithNoise().simulate_batch(1, normed_uv, noiseimage)
+normed_uv  = model.NormalisedUV().simulate_batch(1, tracked_uv)              # closed form, noise-free
+# Science observation, explicitly per 30 s frame: V = g_a g_b* Ĩ(u_f) + n for every on-baseline and
+# frame, n drawn per visibility (own generator, OBS_NOISE_SEED); x_obs = Σ V / n(u) and
+# x_cal_obs = Σ V / (g_a g_b*) / n(u) with the exact true gains, from the SAME visibilities.
+# The global RNG is advanced exactly as the former ThermalNoiseUV draw did, so V_ref_obs (drawn next
+# from the global RNG) is unchanged.
+_ = torch.randn((1, *model.UV_NOISE_SCALE.shape[1:]), device=model.device)
+x_obs, x_cal_obs, x_nf, counts_pf = model.observe_per_frame(
+    uvimage, gains, g_hat=gains, generator=torch.Generator().manual_seed(settings.OBS_NOISE_SEED))
+assert np.array_equal(counts_pf, to_numpy(model.UV_COUNT)), "per-frame integrations != UV_COUNT"
+_err = np.abs(x_nf - normed_uv).max() / np.abs(normed_uv).max()
+assert _err < 1e-5, f"per-frame noise-free x != NormalisedUV node (relative {_err:.1e})"
+normed_uv  = x_nf                                                           # consistent with x_obs
+noiseimage = x_obs - x_nf                                                   # the noise in x_obs
 obsx_obs   = model.DirtyImageFromUV().simulate_batch(1, x_obs)
 obsx_nf    = model.DirtyImageFromUV().simulate_batch(1, normed_uv)       # noise-free dirty image
 noise_img  = model.DirtyImageFromUV().simulate_batch(1, noiseimage)      # noise image
@@ -114,9 +132,8 @@ _err = np.abs(obsx_obs - (obsx_nf + noise_img)).max() / max(np.abs(obsx_obs).max
 assert _err < 1e-5, f"obsx_obs != obsx_nf + noise_image (relative {_err:.1e})"
 pk_obs     = model.PkFromDirtyImage().simulate_batch(1, obsx_obs)
 V_ref      = model.ReferenceVisFromGains().simulate_batch(1, gains)
-# Calibrated ("corrected") observation: x_obs divided by the normalised UV map of the EXACT true
-# gains, so the gain effect cancels perfectly (training sims use the batch-mean gains instead)
-x_cal_obs    = model.CalibratedUV(fixed_gains=gains).simulate_batch(1, x_obs, gains)
+# Calibrated ("corrected") observation: x_cal_obs from above, every visibility corrected with the
+# EXACT true gains, so the gain effect cancels perfectly (training sims use the batch estimate ĝ)
 obsx_cal_obs = model.DirtyImageFromUV().simulate_batch(1, x_cal_obs)
 pk_cal_obs   = model.PkFromDirtyImage().simulate_batch(1, obsx_cal_obs)
 
@@ -235,11 +252,12 @@ for start in range(0, N_NORM, NORM_CHUNK):
     img_b = model.SkyImageFromBrightness().simulate_batch(B, model.BrightnessFromDensity().simulate_batch(
         B, model.DensityFromPw().simulate_batch(B, pw_b)))
     uv_b  = model.UVSkyFromImage().simulate_batch(B, img_b)
-    trk_b = model.TrackedUVFromSky().simulate_batch(B, uv_b, model.UVTracksFromGains().simulate_batch(B, g_b))
+    st_b  = model.UVTracksFromGains().simulate_batch(B, g_b)
+    trk_b = model.TrackedUVFromSky().simulate_batch(B, uv_b, st_b)
     x_b   = model.VisibilitiesWithNoise().simulate_batch(
         B, model.NormalisedUV().simulate_batch(B, trk_b), model.ThermalNoiseUV().simulate_batch(B, uv_b))
-    pk_b  = model.PkFromDirtyImage().simulate_batch(
-        B, model.DirtyImageFromUV().simulate_batch(B, model.CalibratedUV().simulate_batch(B, x_b, g_b)))
+    xc_b  = model.CalibratedUV().simulate_batch(B, x_b, uv_b, st_b, g_b)
+    pk_b  = model.PkFromDirtyImage().simulate_batch(B, model.DirtyImageFromUV().simulate_batch(B, xc_b))
     # as PkVRefEmbedding.encode: round-off-only / empty bins dropped (NaN here), log10 of the rest
     pk_b  = func.drop_roundoff_bins(torch.as_tensor(np.nan_to_num(pk_b.astype(np.float32), nan=0.0)),
                                     1e-11, fill=float("nan"))

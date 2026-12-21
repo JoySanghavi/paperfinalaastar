@@ -93,13 +93,13 @@ GAIN_TH_STD   = 0.5
 # AA* station A_eff/T_sys = 1.066 m^2/K at 142.04 MHz (SKAO-TEL-0000818 Rev 02 Table 5, SEFD = 2591 Jy),
 # dnu = 227.0 kHz (one 4 Mpc slice, Giri eq. 3), dtau = 30 s: 0.9930 Jy = 6.913e4 mK complex std
 # (Re, Im 0.7022 Jy each). With dnu = 10 MHz it would be 0.1496 Jy. notebooks/noiseclaude.ipynb section 2b.
-# The noise uses a channel DNU_HZ = 16 x 227 kHz = 3.632 MHz wide: sigma ∝ 1/sqrt(dnu), so 0.9930 / 4
-# = 0.24825 Jy = 1.728e4 mK complex std (Re, Im 0.1755 Jy each). The sky is still ONE 4 Mpc slice,
-# while 3.632 MHz spans ~64 Mpc along the line of sight (which would lower the 21-cm fluctuations),
-# so with this noise the signal-to-noise is optimistic.
+# The noise channel DNU_HZ is one 227 kHz slice, the same 4 Mpc slice as the simulated sky, so signal and
+# noise refer to the same channel. sigma ∝ 1/sqrt(dnu): a wider channel, DNU_HZ = m x DNU_SLICE_HZ, divides
+# the noise by sqrt(m) (16 x: 0.24825 Jy; 25 x: 0.1986 Jy, the data/ of run_19), but the sky would still be
+# one 4 Mpc slice, which overstates the 21-cm fluctuations of a wider channel (optimistic signal-to-noise).
 DNU_SLICE_HZ = 227.0e3                 # one 4 Mpc slice: the dnu the 0.9930 Jy above was computed for
-DNU_HZ       = 25 * DNU_SLICE_HZ       # channel width of the noise: 3.632 MHz
-NOISE_STD    = 0.9930 * (DNU_SLICE_HZ / DNU_HZ) ** 0.5   # [Jy] = 0.24825
+DNU_HZ       = 1 * DNU_SLICE_HZ       # channel width of the noise: 227 kHz (one 4 Mpc slice)
+NOISE_STD    = 0.9930 * (DNU_SLICE_HZ / DNU_HZ) ** 0.5   # [Jy] = 0.9930
 NOISE_UNIT   = "Jy"
 # Observing time: the 4 h track (PADDED_PATH) is observed on N_DAYS days with the same UV coverage
 # (it repeats every sidereal day), so every baseline / UV pixel has N_DAYS times the integrations
@@ -115,7 +115,7 @@ T_OBS_H = N_DAYS * TOTAL_TIME_H      # total observing time [h] (derived)
 # at the beam / phase centre, pixel (N_PIX // 2, N_PIX // 2). Narrow and on the phase centre
 # → the same S_ref ≈ CALIBRATOR_FLUX / N_PIX on every observed baseline.
 # 2.7e5 mK (≈ 0.03 Jy; 1 Jy ≈ 8.9e6 mK): |S_ref| ≈ 2.14e3 mK per observed baseline.
-# run_01-run_11 used 2.7 mK (|S_ref| ≈ 0.0214 mK; their data/ is kept in data_cal2p7mK/).
+# run_01-run_11 used 2.7 mK (|S_ref| ≈ 0.0214 mK; their data/ is data_cal2p7mK/ in git commit 116e6e1, deleted from the working tree).
 CALIBRATOR_FLUX  = 2.7e5   # [mK]
 CALIBRATOR_SIGMA = 0.3   # [px]
 
@@ -135,6 +135,8 @@ TRUE_Z_SEED  = 99       # true z: a prior draw → true gains z_to_gains(true_z)
 # a pixel rms σ_δ = 0.21, σ_T = 5.7 mK (δ < -1 in ~1e-6 of pixels) for a z ≈ 9 slice at 4 Mpc.
 TRUE_PW         = (1.0, -0.5, -2.0, -1.0)
 TRUE_FIELD_SEED = 54    # seed of the true density-field realisation
+OBS_NOISE_SEED  = 77    # seed of the mock observation's per-visibility thermal noise (model.observe_per_frame;
+                        # CPU generator, so the same numbers on CPU and GPU)
 PW_NAMES        = ("log10_A", "n1", "n2", "log10_k_break")
 
 

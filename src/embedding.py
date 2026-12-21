@@ -52,7 +52,10 @@ import torch.nn as nn
 import functionlistnew as func
 import settings
 
-torch.manual_seed(42)
+# Fresh seed per process, not manual_seed(42): this module is imported by the z and pw estimator actors,
+# whose prior draws, proposals and network initialisation must not share a random stream with each
+# other or with the simulator actors. Scripts that need reproducible draws seed after importing.
+func.fresh_seed()
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 

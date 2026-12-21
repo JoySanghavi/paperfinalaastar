@@ -3,18 +3,21 @@
 #
 # Stage 1  q(z  | V_ref):           gains from the reference-calibrator visibilities
 # Stage 2  q(pw | pk_cal):          power spectrum from the P(k) of the calibrated image
-#                                   (x divided by the UV map of the batch-mean gains)
+#                                   (every visibility corrected by the batch-estimate gains ĝ, then gridded)
 #
 #   z ──► gains ──────────────────────────────────────────────► V_ref   [observed]
 #           │   └──► stacked_uv ──┐
 #           │                     ├──► tracked_uv ──► normed_tracked_uv ──┐
 #   pw ──► df ──► bt ──► image ──► uvimage ──┘                            ├──► x
 #          └──► pk_df              └──► noiseimage ──────────────────────┘    │
-#           └──────────────────────────────────────────────────────────────► x_cal ──► obsx_cal ──► pk_cal [observed]
+#   (x, uvimage, stacked_uv, gains) ────────────────────────────────────► x_cal ──► obsx_cal ──► pk_cal [observed]
 #
 # Simulator classes: src/model.py. Set-up (box size, noise, antenna layout, ...):
 # src/settings.py. Observations: data/*.npy, written by `python scripts/gen_mock_data.py`.
 # Run from this directory:  falcon launch  (see README.md)
+# Random numbers: every node runs in its own Ray actor and src/ seeds 42 at import, so the stochastic
+# nodes (df, noiseimage, V_ref, x_cal) set `fresh_seed: true` (reseed from OS entropy); without it they
+# draw identical numbers. src/embedding.py does the same for the z / pw estimator actors.
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
@@ -48,11 +51,11 @@ buffer:
   # min_samples, validation_samples and simulate_count scaled down 4x (previously 16384 /
   # 1024 / 2048; max_samples unchanged) to shorten the initial simulation
   # (min_samples + validation_samples = 4352 samples, ~4 MB each).
-  # max_samples 8192 (was 32768): the INITIAL min_samples + validation_samples simulations are
+  # max_samples 16384 (run_14 on; 8192 in run_08-run_13, 32768 before): the INITIAL min_samples + validation_samples simulations are
   # always drawn from the prior (falcon, whatever prior_epochs says). Their calibration gains
   # (batch estimate, node x_cal) are the prior-median gains (|g| ≈ 1, θ ≈ 0, a 29° phase spread),
   # so their pk_cal is only weakly calibrated; the buffer drops the oldest training samples beyond
-  # max_samples, which evicts them after ~16 rounds of simulate_count instead of ~56.
+  # max_samples, which evicts them after ~32 rounds of simulate_count (512).
   min_samples:         4096
   max_samples:         16384
   validation_samples:  1024
@@ -452,6 +455,7 @@ graph:
     parents: [pw]
     simulator:
       _target_: model.DensityFromPw
+      fresh_seed: true
     ray:
       num_gpus: 0.02
 
@@ -502,6 +506,7 @@ graph:
     parents: [uvimage]
     simulator:
       _target_: model.ThermalNoiseUV
+      fresh_seed: true
     ray:
       num_gpus: 0.02
 
@@ -531,18 +536,23 @@ graph:
   #   # observed: "data/pk_obs.npy"   # (stage-2 evidence in run_01-run_08, with V_ref)
 
   x_cal:
-    # x calibrated with estimated gains (B, 2, 128, 128): x / (uv map of ĝ / integrations per
-    # pixel), unsampled pixels 0 (func.calibrate_uv). ĝ = the MEAN gains of the batch (complex
-    # mean): once z is drawn from the stage-1 posterior, ĝ ≈ the posterior mean and each sample
-    # keeps a residual g / ĝ (calibrating with its own gains would cancel them exactly). The
-    # initial buffer is drawn from the prior: uniform phases, ĝ ≈ 0, pk_cal meaningless (no
-    # fallback); buffer.max_samples is small so these are evicted early.
-    parents: [x, gains]
+    # x with every visibility corrected by the estimated gains before gridding (B, 2, 128, 128):
+    # (1/n) Σ V / (ĝ_a ĝ_b*) per UV pixel, as for real data; unsampled pixels 0. Built from x: the
+    # signal Ĩ uv(g/ĝ)/n, x's own noise scaled by uv(1/ĝ)/n, and the part of the corrected noise that the
+    # gridded x does not determine (model.CalibratedUV; checked against an explicit per-frame
+    # observation). ĝ = batch estimate (mean |g| × circular-mean phase) of the batch's gains: once z is
+    # drawn from the stage-1 posterior, ĝ ≈ the posterior mean and each sample keeps a residual g / ĝ
+    # (calibrating with its own gains would cancel them exactly). The initial buffer is drawn from the
+    # prior, so its ĝ is the prior median and pk_cal is only weakly calibrated; buffer.max_samples is
+    # small so these are evicted early. (Up to run_19: x / [uv(ĝ)/n], model.PixelCalibratedUV.)
+    parents: [x, uvimage, stacked_uv, gains]
     simulator:
       _target_: model.CalibratedUV
+      fresh_seed: true
     ray:
       num_gpus: 0.02
-    # Batches of 512 (= buffer.simulate_count), so the batch estimate is never over a few samples
+    # Batches of 512 (= buffer.simulate_count), so the batch estimate is never over a few samples;
+    # the per-sample uv(g/ĝ) maps are computed in chunks of 128 inside (memory, as stacked_uv)
     sample_chunk_size: 512
   obsx_cal:
     # "Corrected" image of x_cal (B, 2, 128, 128) real [mK].
@@ -553,7 +563,8 @@ graph:
       num_gpus: 0.02
   pk_cal:
     # P(k) of each subset's corrected image (B, 2, n_bins): stage-2 evidence. The observation
-    # (scripts/gen_mock_data.py) is x_obs calibrated with the exact true gains.
+    # (scripts/gen_mock_data.py) is observed frame by frame (fresh noise per visibility and 30 s frame),
+    # every visibility corrected with the exact true gains, then gridded (model.observe_per_frame).
     parents: [obsx_cal]
     simulator:
       _target_: model.PkFromDirtyImage
@@ -569,6 +580,7 @@ graph:
     parents: [gains]
     simulator:
       _target_: model.ReferenceVisFromGains
+      fresh_seed: true
     ray:
       num_gpus: 0.02
     sample_chunk_size: 128   # (B, 307, 307) complex intermediates (noise), stored (B, N_ON, N_ON)
